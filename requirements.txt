@@ -10,4 +10,9 @@ fredapi
 feedparser
 flask
 pytz
+gunicorn
+backtesting
+ccxt
+cot_reports
+arch
 youtube-transcript-api
