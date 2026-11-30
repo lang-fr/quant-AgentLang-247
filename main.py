@@ -395,7 +395,7 @@ def build_master_confirmation_message(
         f"- Orderbook Heatmap BTC: {ob_line}\n"
         f"- News Blackout USD: {blackout} {news_list}\n"
         f"- Breaking Headlines: {' | '.join(h['title'] for h in breaking[:3])}\n\n"
-        f"Tulis analisa tajam dalam Bahasa Indonesia dengan tepat 3 poin bernomor:\n"
+        f"Tulis analisa tajam dalam Bahasa Indonesia dalam tepat 3 poin bernomor:\n"
         f"1. Makro, Yields & Likuiditas Global:\n"
         f"2. Konfluensi 8 Pilar Intermarket, OHLC Pivot (NH/NL) & Orderflow:\n"
         f"3. Skeptic Veto & Manajemen Tail Risk (GARCH/CVaR):"
@@ -435,6 +435,7 @@ def format_asset_report(
     passed: bool,
     errors: list[str],
     asset_quant: Dict[str, Any],
+    dmm_cached: Optional[Dict[str, Any]] = None,
 ) -> str:
     setups = bundle.get("setups", {})
     risk_usd = round(exec_engine.balance * (exec_engine.risk_pct / 100.0), 1)
@@ -477,7 +478,7 @@ def format_asset_report(
             ]
         )
 
-    dmm = quant_dmm_engine.run_all_three_pillars(symbol)
+    dmm = dmm_cached if dmm_cached is not None else quant_dmm_engine.run_all_three_pillars(symbol)
     qs = dmm.get("quant_statistics", {})
     dv = dmm.get("derivatives_microstructure", {})
     mm = dmm.get("market_making_orderbook", {})
@@ -523,6 +524,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
     summary_parts = [master_msg[:1800]]
 
     for sym in ("XAUUSD", "BTCUSDT"):
+        dmm_cached = quant_dmm_engine.run_all_three_pillars(sym)
         raw_bundle = alpha_engine.build_cascade_setups(sym, feeds, macro_bias)
         refined_bundle, engine_name = alpha_engine.refine_setups_with_flagship_ai(sym, raw_bundle, intel, ai_router)
         score = alpha_engine.calculate_confluence_score(sym, intel, macro_bias, refined_bundle.get("mtf_ladder"))
@@ -541,7 +543,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                 raw_score=score,
                 intel=intel,
                 q_scan=q_scan,
-                dmm=quant_dmm_engine.run_all_three_pillars(sym),
+                dmm=dmm_cached,
                 news_blackout=blackout,
             )
             if isinstance(jury_audit, dict):
@@ -552,9 +554,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
         except Exception as _ja_err:
             print("Jury audit fallback:", _ja_err)
 
-        setup_id = save_setup_bundle(sym, refined_bundle["live_price"], final_score, refined_bundle)
-        msg = format_asset_report(sym, refined_bundle, final_score, engine_name, passed, errors, asset_q)
-
+        hub_extra_lines: List[str] = []
         if unified_hub is not None:
             try:
                 hub_res = unified_hub.run_unified_analysis(
@@ -580,7 +580,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                     passed = False
                     errors = list(errors) + list(add_guard.get("extra_warnings", []))
 
-                extra_lines = [
+                hub_extra_lines = [
                     "",
                     "🛡️ KONFIRMASI TAMBAHAN UNIFIED HUB 360°:",
                     f"• Playbook & Sesi WIB: {hub_res.get('active_playbook', '-')} | {add_guard.get('wib_session', '-')}",
@@ -589,24 +589,17 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                     f"• Dewan Juri 4-Agen: Skor Final {final_score}/100 ({j_audit.get('status_label', '-')}) | Red Flags: {', '.join(j_audit.get('red_flags', [])) or 'NIHIL'}",
                     f"• Risk Engine CRO: {r_verd.get('reason', '-')}",
                 ]
-                msg = msg + "\n" + "\n".join(extra_lines)
             except Exception as _hub_err:
                 print(f"[WARN] UnifiedHub enrichment {sym}: {_hub_err}")
 
-        buttons = {
-            "inline_keyboard": [
-                [
-                    {"text": "✅ Approve Scalp", "callback_data": f"approve_scalp_{setup_id}"},
-                    {"text": "✅ Approve Intraday", "callback_data": f"approve_intraday_{setup_id}"},
-                ],
-                [
-                    {"text": "✅ Approve Swing", "callback_data": f"approve_swing_{setup_id}"},
-                    {"text": "❌ Reject", "callback_data": f"reject_{setup_id}"},
-                ],
-            ]
-        }
-        send_telegram(msg, reply_markup=buttons)
+        # Simpan ke SQLite setelah skor terkalibrasi penuh oleh Dewan Juri & Unified Hub
+        setup_id = save_setup_bundle(sym, refined_bundle["live_price"], final_score, refined_bundle)
+        msg = format_asset_report(sym, refined_bundle, final_score, engine_name, passed, errors, asset_q, dmm_cached=dmm_cached)
+        if hub_extra_lines:
+            msg = msg + "\n" + "\n".join(hub_extra_lines)
 
+        auto_executed_now = False
+        auto_exec_summary = ""
         if AUTO_EXECUTE_ENABLED and passed and final_score >= MIN_CONFLUENCE_SCORE and not blackout and intraday_setup:
             try:
                 q_res = check_and_consume_session_quota(sym, "INTRADAY")
@@ -617,6 +610,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
             if quota_ok:
                 res = exec_engine.execute_horizon_setup(sym, "INTRADAY", intraday_setup)
                 update_setup_status(setup_id, "AUTO_EXECUTED_INTRADAY")
+                auto_executed_now = True
                 try:
                     record_trade_journal(
                         symbol=sym,
@@ -638,12 +632,32 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                     f"  - Layer {l['layer']}: {l['order_type']} @ {l['price']} | Lot: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
                     for l in res["plan"]["layers"]
                 )
-                send_telegram(
+                auto_exec_summary = (
                     f"⚡ AUTO-EXECUTE INTRADAY AKTIF — {sym} (Setup #{setup_id} | Skor {final_score}/100)\n"
                     f"Mode: {res['mode']} | {quota_msg}\n"
                     f"{layers_txt}\n"
                     f"Status: {res['message']}"
                 )
+
+        # Hanya tampilkan tombol Approve jika belum auto-executed agar tidak terjadi double-order
+        buttons = None
+        if not auto_executed_now:
+            buttons = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Approve Scalp", "callback_data": f"approve_scalp_{setup_id}"},
+                        {"text": "✅ Approve Intraday", "callback_data": f"approve_intraday_{setup_id}"},
+                    ],
+                    [
+                        {"text": "✅ Approve Swing", "callback_data": f"approve_swing_{setup_id}"},
+                        {"text": "❌ Reject", "callback_data": f"reject_{setup_id}"},
+                    ],
+                ]
+            }
+
+        send_telegram(msg, reply_markup=buttons)
+        if auto_exec_summary:
+            send_telegram(auto_exec_summary)
 
         summary_parts.append(f"{sym} Score {final_score}/100: {json.dumps(refined_bundle.get('setups', {}))[:450]}")
 
@@ -813,6 +827,12 @@ def process_callback_query(cb: dict):
         record = get_setup_bundle(sid)
         if not record:
             send_telegram(f"⚠️ Data Setup #{sid} tidak ditemukan di database.")
+            return
+
+        # Guard anti double-order jika setup sudah tereksekusi otomatis atau manual sebelumnya
+        current_status = str(record.get("status", ""))
+        if current_status.startswith("AUTO_EXECUTED") or current_status.startswith("APPROVED"):
+            send_telegram(f"ℹ️ Setup #{sid} sudah berstatus {current_status} (diabaikan untuk mencegah double-order).")
             return
 
         setups = record["bundle"].get("setups", {})
