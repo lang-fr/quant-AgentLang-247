@@ -1,5 +1,6 @@
 import os
 import time
+import math
 import hmac
 import hashlib
 from typing import Any, Optional
@@ -214,9 +215,13 @@ class InstitutionalExecutionEngine:
         tp1_px = _safe_float(setup.get("tp1"), entry_px)
         sl_dist = max(abs(entry_px - sl_px), 1.0)
 
+        # Wajib >= 110 USDT agar tidak pernah ditolak MIN_NOTIONAL ($100) jika BTC < $50k
         risk_usd = round(avail * (self.risk_pct / 100.0), 2)
-        net_qty = round(max(risk_usd / sl_dist, 0.002), 3)
+        min_notional_qty = math.ceil((110.0 / max(entry_px, 1.0)) * 1000.0) / 1000.0
+        net_qty = round(max(risk_usd / sl_dist, 0.002, min_notional_qty), 3)
 
+        # Pastikan One-Way Mode aktif (mencegah error -4061 Position side mismatch) & set leverage
+        self._binance_request("POST", "/fapi/v1/positionSide/dual", {"dualSidePosition": "false"})
         self._binance_request("POST", "/fapi/v1/leverage", {"symbol": clean_sym, "leverage": self.binance_leverage})
 
         order_res = self._binance_request(
