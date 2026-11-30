@@ -8,10 +8,10 @@ import yfinance as yf
 class InstitutionalSMCAlphaEngine:
     """
     Mesin Kuantitatif & Hybrid Alpha Full-Stack Top-Down (1MON -> W1 -> D1 -> H4 -> H1 -> M30 -> M15 -> M5 -> M1).
-    Menggabungkan 3 Pendekatan Trading Utama secara simultan:
-      1. Institutional Order Flow + Liquidity Sweep + SMC/ICT (OB, Breaker Block, FVG, SSL/BSL, MSS, Fib OTE, Killzones, SMT)
-      2. Multi-Timeframe Confluence Pullback (MCP) + Price Action (Engulfing/Rejection) + RBS/SBR + OHLC Equilibrium
-      3. AI-Enhanced Breakout with Volume Confirmation (Displacement + BOS + Vol Z-Score >= 1.5 + CVD + L2 Heatmap)
+    Menggabungkan:
+      1. Institutional Order Flow + Liquidity Sweep + SMC/ICT (OB, Breaker Block, FVG, 50% CE, Fib OTE, Killzones, SMT)
+      2. Multi-Timeframe Confluence Pullback (MCP) + Validasi Candle Penutup (Engulfing / Pin Bar / Breakout-Retest)
+      3. AI-Enhanced Breakout + Volume Z-Score + CVD + Absorption di Area Sweep
     """
 
     TF_ORDER = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "1MON"]
@@ -354,6 +354,7 @@ class InstitutionalSMCAlphaEngine:
             vol_sum += vol
 
         cvd = sum(deltas)
+        last_delta = deltas[-1]
         vwap = (pv_sum / vol_sum) if vol_sum > 0 else recent[-1]["close"]
 
         var_p = sum((t - vwap) ** 2 for t in typicals) / max(len(typicals), 1)
@@ -367,30 +368,60 @@ class InstitutionalSMCAlphaEngine:
 
         last = recent[-1]
         prev = recent[-2]
+        prev2 = recent[-3] if len(recent) >= 3 else prev
         body = abs(last["close"] - last["open"])
         rng = max(last["high"] - last["low"], 1e-6)
         upper_wick = last["high"] - max(last["open"], last["close"])
         lower_wick = min(last["open"], last["close"]) - last["low"]
+        body_ratio = body / rng
 
-        absorption = (vol_zscore >= 1.2) and ((body / rng) < 0.35)
+        # Absorption: volume tinggi/menyerap, delta agresif melawan pergerakan bersih atau body kecil tertahan likuiditas
+        bull_absorption = (vol_zscore >= 1.1) and (body_ratio <= 0.42) and (lower_wick >= body * 1.4) and (last["close"] >= prev["low"])
+        bear_absorption = (vol_zscore >= 1.1) and (body_ratio <= 0.42) and (upper_wick >= body * 1.4) and (last["close"] <= prev["high"])
+        absorption = bool(bull_absorption or bear_absorption or ((vol_zscore >= 1.3) and (body_ratio < 0.32)))
 
         pa_signal = "NEUTRAL"
-        if last["close"] > last["open"] and prev["close"] < prev["open"] and last["close"] >= prev["open"] and last["open"] <= prev["close"]:
-            pa_signal = "BULLISH_ENGULFING"
-        elif last["close"] < last["open"] and prev["close"] > prev["open"] and last["close"] <= prev["open"] and last["open"] >= prev["close"]:
-            pa_signal = "BEARISH_ENGULFING"
-        elif lower_wick > (body * 2.0) and lower_wick > upper_wick:
-            pa_signal = "BULLISH_REJECTION_WICK"
-        elif upper_wick > (body * 2.0) and upper_wick > lower_wick:
-            pa_signal = "BEARISH_REJECTION_WICK"
+        close_confirmed = False
+        if (
+            last["close"] > last["open"]
+            and prev["close"] < prev["open"]
+            and last["close"] > prev["high"]
+            and last["open"] <= prev["close"]
+        ):
+            pa_signal = "BULLISH_ENGULFING_CLOSE"
+            close_confirmed = True
+        elif (
+            last["close"] < last["open"]
+            and prev["close"] > prev["open"]
+            and last["close"] < prev["low"]
+            and last["open"] >= prev["close"]
+        ):
+            pa_signal = "BEARISH_ENGULFING_CLOSE"
+            close_confirmed = True
+        elif lower_wick >= (body * 2.2) and body_ratio <= 0.30 and lower_wick > upper_wick and last["close"] > prev["close"]:
+            pa_signal = "BULLISH_PINBAR_CLOSE"
+            close_confirmed = True
+        elif upper_wick >= (body * 2.2) and body_ratio <= 0.30 and upper_wick > lower_wick and last["close"] < prev["close"]:
+            pa_signal = "BEARISH_PINBAR_CLOSE"
+            close_confirmed = True
+        elif prev2["close"] > prev["high"] and last["low"] <= prev["high"] and last["close"] > prev["high"]:
+            pa_signal = "BULLISH_BREAKOUT_RETEST_CLOSE"
+            close_confirmed = True
+        elif prev2["close"] < prev["low"] and last["high"] >= prev["low"] and last["close"] < prev["low"]:
+            pa_signal = "BEARISH_BREAKOUT_RETEST_CLOSE"
+            close_confirmed = True
 
         return {
             "cvd": cvd,
+            "last_delta": last_delta,
             "vwap": round(vwap, 2),
             "vwap_z": vwap_z,
             "vol_zscore": vol_zscore,
             "absorption": absorption,
+            "bull_absorption": bull_absorption,
+            "bear_absorption": bear_absorption,
             "pa_signal": pa_signal,
+            "close_confirmed": close_confirmed,
         }
 
     def _extract_unmitigated_pois(self, scan_bars: list[dict], atr: float, tf_name: str) -> dict:
@@ -408,26 +439,27 @@ class InstitutionalSMCAlphaEngine:
             if c_imp["close"] > c_imp["open"] and imp_body >= max(atr * 1.05, 1e-6):
                 zone_top = max(c_base["open"], c_base["close"])
                 zone_bot = c_base["low"]
+                ce_50 = round((zone_top + zone_bot) / 2.0, 2)
                 min_after = min(b["low"] for b in after_slice)
                 if min_after >= zone_bot and last_close >= zone_bot:
-                    entry_px = round((zone_top + zone_bot) / 2.0, 2)
                     bull_pois.append(
                         {
-                            "price": entry_px,
+                            "price": ce_50,
+                            "ce_50": ce_50,
                             "zone_top": round(zone_top, 2),
                             "zone_bot": round(zone_bot, 2),
-                            "label": f"Unmitigated OB/Demand {tf_name}",
+                            "label": f"50% CE OB/Demand {tf_name}",
                             "priority": 1,
                         }
                     )
                 elif min_after < zone_bot and last_close < zone_bot:
-                    entry_px = round((zone_top + zone_bot) / 2.0, 2)
                     bear_pois.append(
                         {
-                            "price": entry_px,
+                            "price": ce_50,
+                            "ce_50": ce_50,
                             "zone_top": round(zone_top, 2),
                             "zone_bot": round(zone_bot, 2),
-                            "label": f"Bearish Breaker Block {tf_name}",
+                            "label": f"50% CE Bearish Breaker {tf_name}",
                             "priority": 2,
                         }
                     )
@@ -435,15 +467,16 @@ class InstitutionalSMCAlphaEngine:
             if c_next["low"] > c_base["high"]:
                 fvg_top = c_next["low"]
                 fvg_bot = c_base["high"]
+                ce_fvg = round((fvg_top + fvg_bot) / 2.0, 2)
                 min_after = min(b["low"] for b in after_slice)
                 if min_after >= fvg_bot and last_close >= fvg_bot:
-                    entry_px = round((fvg_top + fvg_bot) / 2.0, 2)
                     bull_pois.append(
                         {
-                            "price": entry_px,
+                            "price": ce_fvg,
+                            "ce_50": ce_fvg,
                             "zone_top": round(fvg_top, 2),
                             "zone_bot": round(fvg_bot, 2),
-                            "label": f"Unmitigated FVG {tf_name}",
+                            "label": f"50% CE FVG {tf_name}",
                             "priority": 2,
                         }
                     )
@@ -451,26 +484,27 @@ class InstitutionalSMCAlphaEngine:
             if c_imp["close"] < c_imp["open"] and imp_body >= max(atr * 1.05, 1e-6):
                 zone_bot = min(c_base["open"], c_base["close"])
                 zone_top = c_base["high"]
+                ce_50 = round((zone_top + zone_bot) / 2.0, 2)
                 max_after = max(b["high"] for b in after_slice)
                 if max_after <= zone_top and last_close <= zone_top:
-                    entry_px = round((zone_top + zone_bot) / 2.0, 2)
                     bear_pois.append(
                         {
-                            "price": entry_px,
+                            "price": ce_50,
+                            "ce_50": ce_50,
                             "zone_top": round(zone_top, 2),
                             "zone_bot": round(zone_bot, 2),
-                            "label": f"Unmitigated OB/Supply {tf_name}",
+                            "label": f"50% CE OB/Supply {tf_name}",
                             "priority": 1,
                         }
                     )
                 elif max_after > zone_top and last_close > zone_top:
-                    entry_px = round((zone_top + zone_bot) / 2.0, 2)
                     bull_pois.append(
                         {
-                            "price": entry_px,
+                            "price": ce_50,
+                            "ce_50": ce_50,
                             "zone_top": round(zone_top, 2),
                             "zone_bot": round(zone_bot, 2),
-                            "label": f"Bullish Breaker Block {tf_name}",
+                            "label": f"50% CE Bullish Breaker {tf_name}",
                             "priority": 2,
                         }
                     )
@@ -478,15 +512,16 @@ class InstitutionalSMCAlphaEngine:
             if c_next["high"] < c_base["low"]:
                 fvg_top = c_base["low"]
                 fvg_bot = c_next["high"]
+                ce_fvg = round((fvg_top + fvg_bot) / 2.0, 2)
                 max_after = max(b["high"] for b in after_slice)
                 if max_after <= fvg_top and last_close <= fvg_top:
-                    entry_px = round((fvg_top + fvg_bot) / 2.0, 2)
                     bear_pois.append(
                         {
-                            "price": entry_px,
+                            "price": ce_fvg,
+                            "ce_50": ce_fvg,
                             "zone_top": round(fvg_top, 2),
                             "zone_bot": round(fvg_bot, 2),
-                            "label": f"Unmitigated FVG {tf_name}",
+                            "label": f"50% CE FVG {tf_name}",
                             "priority": 2,
                         }
                     )
@@ -498,9 +533,10 @@ class InstitutionalSMCAlphaEngine:
             bull_pois.append(
                 {
                     "price": round(early_high, 2),
+                    "ce_50": round(early_high - atr * 0.10, 2),
                     "zone_top": round(early_high + atr * 0.15, 2),
                     "zone_bot": round(early_high - atr * 0.35, 2),
-                    "label": f"RBS Flip {tf_name}",
+                    "label": f"RBS Flip Retest {tf_name}",
                     "priority": 3,
                 }
             )
@@ -508,9 +544,10 @@ class InstitutionalSMCAlphaEngine:
             bear_pois.append(
                 {
                     "price": round(early_low, 2),
+                    "ce_50": round(early_low + atr * 0.10, 2),
                     "zone_top": round(early_low + atr * 0.35, 2),
                     "zone_bot": round(early_low - atr * 0.15, 2),
-                    "label": f"SBR Flip {tf_name}",
+                    "label": f"SBR Flip Retest {tf_name}",
                     "priority": 3,
                 }
             )
@@ -528,6 +565,7 @@ class InstitutionalSMCAlphaEngine:
             bull_pois.append(
                 {
                     "price": fib_ote_bull,
+                    "ce_50": fib_ote_bull,
                     "zone_top": round(swing_high - (0.618 * leg), 2),
                     "zone_bot": round(swing_high - (0.786 * leg), 2),
                     "label": f"Fib OTE 0.705 {tf_name}",
@@ -538,6 +576,7 @@ class InstitutionalSMCAlphaEngine:
             bear_pois.append(
                 {
                     "price": fib_ote_bear,
+                    "ce_50": fib_ote_bear,
                     "zone_top": round(swing_low + (0.786 * leg), 2),
                     "zone_bot": round(swing_low + (0.618 * leg), 2),
                     "label": f"Fib OTE 0.705 {tf_name}",
@@ -584,12 +623,17 @@ class InstitutionalSMCAlphaEngine:
                 "eqh_pool": 0.0,
                 "eql_pool": 0.0,
                 "cvd": 0.0,
+                "last_delta": 0.0,
                 "vwap": 0.0,
                 "vwap_z": 0.0,
                 "vol_zscore": 0.0,
                 "absorption": False,
+                "bull_absorption": False,
+                "bear_absorption": False,
                 "pa_signal": "NEUTRAL",
+                "close_confirmed": False,
                 "has_sweep_mss": False,
+                "has_displacement": False,
                 "has_vol_breakout": False,
                 "active_strategy_tag": "INSUFFICIENT_BARS",
                 "sweep_tag": "INSUFFICIENT_BARS",
@@ -617,21 +661,23 @@ class InstitutionalSMCAlphaEngine:
         prev_low = min(b["low"] for b in recent[-12:-2])
         last_high = recent[-1]["high"]
         last_low = recent[-1]["low"]
+        last_body = abs(recent[-1]["close"] - recent[-1]["open"])
+        has_displacement = last_body >= max(atr * 1.15, 1e-6)
 
         has_sweep_mss = False
         has_vol_breakout = False
         active_strategy_tag = "Strat-2: MCP Pullback"
         sweep_tag = "BOS + Structural POI"
 
-        if last_low < prev_low and last_close > prev_low:
+        if last_low < prev_low and last_close > prev_low and (has_displacement or qf["close_confirmed"]):
             bias = "BULLISH"
             has_sweep_mss = True
-            active_strategy_tag = "Strat-1: Orderflow + SSL Sweep"
+            active_strategy_tag = "Strat-1: Orderflow + SSL Sweep + Shift"
             sweep_tag = "SSL Sweep + Bullish MSS" + (" + Absorption" if qf["absorption"] else "")
-        elif last_high > prev_high and last_close < prev_high:
+        elif last_high > prev_high and last_close < prev_high and (has_displacement or qf["close_confirmed"]):
             bias = "BEARISH"
             has_sweep_mss = True
-            active_strategy_tag = "Strat-1: Orderflow + BSL Sweep"
+            active_strategy_tag = "Strat-1: Orderflow + BSL Sweep + Shift"
             sweep_tag = "BSL Sweep + Bearish MSS" + (" + Absorption" if qf["absorption"] else "")
         elif last_close > prev_high and qf["vol_zscore"] >= 1.5 and qf["cvd"] > 0:
             bias = "BULLISH"
@@ -659,6 +705,7 @@ class InstitutionalSMCAlphaEngine:
             "bias": bias,
             "atr": atr,
             "has_sweep_mss": has_sweep_mss,
+            "has_displacement": has_displacement,
             "has_vol_breakout": has_vol_breakout,
             "active_strategy_tag": active_strategy_tag,
             "sweep_tag": sweep_tag,
@@ -727,11 +774,17 @@ class InstitutionalSMCAlphaEngine:
                 st = tf_stats.get(tf, {})
                 pool = st.get("bull_pois", []) if is_buy else st.get("bear_pois", [])
                 for poi in pool:
-                    px = poi["price"]
+                    px = float(poi.get("ce_50") or poi["price"])
                     dist = (live_price - px) if is_buy else (px - live_price)
-                    min_dist = -(tf_stats.get("M5", {}).get("atr", 0.0) * 0.5) if horizon_mode in ("SCALP", "INTRADAY") else 0.0
+                    min_dist = -(tf_stats.get("M5", {}).get("atr", 0.0) * 0.35) if horizon_mode in ("SCALP", "INTRADAY") else 0.0
                     if min_dist <= dist <= max_pullback:
-                        candidates.append((poi["priority"], abs(dist), poi))
+                        # Validasi jarak SL agar tetap rapat dan tidak melampaui max_sl
+                        if is_buy:
+                            est_sl_dist = (px - float(poi["zone_bot"])) + (min_sl * 0.35)
+                        else:
+                            est_sl_dist = (float(poi["zone_top"]) - px) + (min_sl * 0.35)
+                        if est_sl_dist <= (max_sl * 1.15):
+                            candidates.append((poi["priority"], abs(dist), {**poi, "price": px}))
 
             if horizon_mode in ("SCALP", "INTRADAY"):
                 wall_lvl = ob_heatmap.get("bid_wall", 0.0) if is_buy else ob_heatmap.get("ask_wall", 0.0)
@@ -744,8 +797,8 @@ class InstitutionalSMCAlphaEngine:
                                 abs(dist_w),
                                 {
                                     "price": wall_lvl,
-                                    "zone_top": wall_lvl,
-                                    "zone_bot": wall_lvl,
+                                    "zone_top": wall_lvl + (min_sl * 0.25),
+                                    "zone_bot": wall_lvl - (min_sl * 0.25),
                                     "label": f"L2 Orderbook Wall ({poi_tfs[0]})",
                                 },
                             )
@@ -757,7 +810,7 @@ class InstitutionalSMCAlphaEngine:
                     "entry": 0.0,
                     "sl": 0.0,
                     "sl_dist": 0.0,
-                    "poi_label": f"WAIT_STRUCTURE (Belum Ada OB/Breaker/FVG/OTE Riil {'/'.join(poi_tfs)})",
+                    "poi_label": f"WAIT_STRUCTURE (Belum Ada 50% CE OB/FVG/OTE Valid {'/'.join(poi_tfs)})",
                 }
 
             if horizon_mode in ("SWING", "HOLD"):
@@ -785,7 +838,7 @@ class InstitutionalSMCAlphaEngine:
         }
 
     def _evaluate_micro_m1_m5_trigger(
-        self, direction: str, live_price: float, entry: float, tf_stats: dict
+        self, direction: str, live_price: float, entry: float, sl: float, tf_stats: dict
     ) -> dict:
         is_buy = "BUY" in direction
         target_bias = "BULLISH" if is_buy else "BEARISH"
@@ -793,30 +846,51 @@ class InstitutionalSMCAlphaEngine:
         m5 = tf_stats.get("M5", {})
         m5_atr = max(float(m5.get("atr", 0.0)), live_price * 0.0005)
 
-        near_poi = abs(live_price - entry) <= (m5_atr * 2.0)
-        ltf_aligned = (m1.get("bias") == target_bias) or (m5.get("bias") == target_bias)
-        has_micro_trigger = bool(
-            m1.get("has_sweep_mss")
-            or m5.get("has_sweep_mss")
-            or m1.get("has_vol_breakout")
-            or m5.get("has_vol_breakout")
-        )
-        pa_ok = ("BULLISH" in str(m5.get("pa_signal", ""))) if is_buy else ("BEARISH" in str(m5.get("pa_signal", "")))
-        cvd_ok = (m1.get("cvd", 0.0) > 0) if is_buy else (m1.get("cvd", 0.0) < 0)
+        # Invalidation ketat jika harga sudah menembus SL sebelum entry limit terpicu
+        sl_breached = (live_price <= sl) if is_buy else (live_price >= sl)
+        if sl_breached:
+            return {
+                "micro_confirmed": False,
+                "invalidated": True,
+                "micro_status": "INVALIDATED_SL_BREACHED (Batal Entry - Struktur Tertembus)",
+            }
 
-        if near_poi and ltf_aligned and (has_micro_trigger or pa_ok or cvd_ok):
+        near_poi = abs(live_price - entry) <= (m5_atr * 2.2)
+        ltf_shift = bool(
+            (m1.get("has_sweep_mss") and m1.get("bias") == target_bias)
+            or (m5.get("has_sweep_mss") and m5.get("bias") == target_bias)
+        )
+        ltf_displacement = bool(
+            (m1.get("has_displacement") and m1.get("bias") == target_bias)
+            or (m5.get("has_displacement") and m5.get("bias") == target_bias)
+        )
+        candle_close_ok = bool(
+            (m5.get("close_confirmed") and ((is_buy and "BULLISH" in str(m5.get("pa_signal", ""))) or (not is_buy and "BEARISH" in str(m5.get("pa_signal", "")))))
+            or (m1.get("close_confirmed") and ((is_buy and "BULLISH" in str(m1.get("pa_signal", ""))) or (not is_buy and "BEARISH" in str(m1.get("pa_signal", "")))))
+        )
+        absorption_ok = bool(
+            (is_buy and (m1.get("bull_absorption") or m5.get("bull_absorption") or (m1.get("absorption") and m1.get("cvd", 0.0) >= 0)))
+            or (not is_buy and (m1.get("bear_absorption") or m5.get("bear_absorption") or (m1.get("absorption") and m1.get("cvd", 0.0) <= 0)))
+        )
+
+        # Wajib ada LTF shift/displacement + konfirmasi penutupan candle atau absorption di dekat POI
+        if near_poi and (ltf_shift or ltf_displacement) and (candle_close_ok or absorption_ok):
+            tag = m5.get("pa_signal") if m5.get("close_confirmed") else ("ABSORPTION_SWEEP" if absorption_ok else "LTF_SHIFT_DISP")
             return {
                 "micro_confirmed": True,
-                "micro_status": f"TRIGGERED_M1_M5_CONFIRMED ({m5.get('pa_signal', 'MSS+CVD')})",
+                "invalidated": False,
+                "micro_status": f"SNIPER_TRIGGERED_M1_M5 ({tag})",
             }
         if near_poi:
             return {
                 "micro_confirmed": False,
-                "micro_status": "AT_POI_WAITING_M1_M5_MSS_CVD (Tunggu Sweep+CHoCH/Engulfing M1-M5)",
+                "invalidated": False,
+                "micro_status": "AT_POI_WAIT_LTF_SHIFT_CLOSE (Tunggu Inducement/Shift + Close/Absorption M1-M5)",
             }
         return {
             "micro_confirmed": False,
-            "micro_status": "RESTING_LIMIT_AT_HTF_POI (Pasang Limit & Tunggu Retrace)",
+            "invalidated": False,
+            "micro_status": "LIMIT_50CE_OTE_RESTING (Limit Order Menunggu Retrace ke Zona POI)",
         }
 
     def _build_horizon_setup(
@@ -883,7 +957,8 @@ class InstitutionalSMCAlphaEngine:
         m1_st = tf_stats["M1"]
         smt_lbl = extra_intel.get("smt", {}).get("smt_label", "SMT Netral")
         kz_lbl = extra_intel.get("kz", {}).get("killzone", "ACTIVE")
-        of_tag = f"CVD:{'POS' if m1_st['cvd'] >= 0 else 'NEG'} VWAP_Z:{m1_st['vwap_z']}"
+        abs_tag = "ABS:YES" if (m1_st.get("absorption") or tf_stats.get("M5", {}).get("absorption")) else "ABS:NO"
+        of_tag = f"CVD:{'POS' if m1_st['cvd'] >= 0 else 'NEG'} {abs_tag} VWAP_Z:{m1_st['vwap_z']}"
         hybrid_tag = f"{anchor_st.get('active_strategy_tag', 'MCP')} | Zone:{anchor_st.get('dealing_zone', 'EQ')}"
 
         if not poi_res["poi_verified"]:
@@ -892,6 +967,7 @@ class InstitutionalSMCAlphaEngine:
                 "status": "WAIT_STRUCTURE",
                 "poi_verified": False,
                 "micro_confirmed": False,
+                "invalidated": False,
                 "micro_status": "NO_VALID_HTF_POI",
                 "hybrid_strategy": hybrid_tag,
                 "direction": direction,
@@ -912,7 +988,7 @@ class InstitutionalSMCAlphaEngine:
         entry = poi_res["entry"]
         sl = poi_res["sl"]
         sl_dist = poi_res["sl_dist"]
-        micro_gate = self._evaluate_micro_m1_m5_trigger(direction, live_price, entry, tf_stats)
+        micro_gate = self._evaluate_micro_m1_m5_trigger(direction, live_price, entry, sl, tf_stats)
 
         lead_poi_data = tf_stats[poi_tfs[-1]]
         if "BUY" in direction:
@@ -936,9 +1012,10 @@ class InstitutionalSMCAlphaEngine:
 
         return {
             "horizon_mode": horizon_mode,
-            "status": "ACTIVE_SNIPER_SETUP",
+            "status": "INVALIDATED" if micro_gate.get("invalidated") else "ACTIVE_SNIPER_SETUP",
             "poi_verified": True,
             "micro_confirmed": micro_gate["micro_confirmed"],
+            "invalidated": micro_gate.get("invalidated", False),
             "micro_status": micro_gate["micro_status"],
             "hybrid_strategy": hybrid_tag,
             "direction": direction,
@@ -1045,7 +1122,6 @@ class InstitutionalSMCAlphaEngine:
             ),
             "SWING (M1-M5-M15-M30-H1-H4-D1-W1)": swing_setup,
             "HOLD / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)": hold_setup,
-            "SWING / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)": hold_setup if hold_setup.get("poi_verified") else swing_setup,
         }
 
         return {
@@ -1180,13 +1256,19 @@ class InstitutionalSMCAlphaEngine:
             errors.append("News Merah USD Aktif (±45m)")
 
         setups = bundle.get("setups", {})
-        verified_setups = [s for s in setups.values() if isinstance(s, dict) and s.get("poi_verified")]
+        verified_setups = [
+            s for s in setups.values() if isinstance(s, dict) and s.get("poi_verified") and not s.get("invalidated")
+        ]
         if not verified_setups:
-            errors.append("Belum Ada POI Struktural Riil (Semua Horizon WAIT_STRUCTURE)")
+            errors.append("Belum Ada POI Struktural Valid / Setup Ter-Invalidasi")
             return False, errors
 
         intraday = setups.get("INTRADAY (M1-M5-M15-M30-H1-H4)")
-        target = intraday if (intraday and intraday.get("poi_verified")) else verified_setups[0]
+        target = (
+            intraday
+            if (intraday and intraday.get("poi_verified") and not intraday.get("invalidated"))
+            else verified_setups[0]
+        )
 
         entry = float(target["entry"])
         sl = float(target["sl"])
