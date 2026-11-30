@@ -108,19 +108,19 @@ class InstitutionalRiskEngine:
             row = c.fetchone()
 
             if row is None:
-                starting_balance = current_balance
+                starting_balance = float(current_balance)
                 kill_switch = 0
                 c.execute(
                     """
                     INSERT INTO daily_equity_tracker (date_utc, starting_balance, current_balance, kill_switch_active)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (today_str, starting_balance, current_balance, kill_switch),
+                    (today_str, starting_balance, float(current_balance), kill_switch),
                 )
             else:
                 starting_balance, kill_switch = float(row[0]), int(row[1])
                 drawdown_pct = (
-                    ((starting_balance - current_balance) / starting_balance) * 100.0
+                    ((starting_balance - float(current_balance)) / starting_balance) * 100.0
                     if starting_balance > 0
                     else 0.0
                 )
@@ -132,21 +132,21 @@ class InstitutionalRiskEngine:
                     SET current_balance = ?, kill_switch_active = ?
                     WHERE date_utc = ?
                     """,
-                    (current_balance, kill_switch, today_str),
+                    (float(current_balance), kill_switch, today_str),
                 )
 
             conn.commit()
             conn.close()
 
             drawdown_pct = (
-                max(0.0, ((starting_balance - current_balance) / starting_balance) * 100.0)
+                max(0.0, ((starting_balance - float(current_balance)) / starting_balance) * 100.0)
                 if starting_balance > 0
                 else 0.0
             )
             return {
                 "kill_switch_active": bool(kill_switch),
                 "starting_balance": round(starting_balance, 2),
-                "current_balance": round(current_balance, 2),
+                "current_balance": round(float(current_balance), 2),
                 "daily_drawdown_pct": round(drawdown_pct, 2),
             }
         except Exception as e:
@@ -239,7 +239,10 @@ class InstitutionalRiskEngine:
         if confluence_score >= 85 and kelly_pct >= self.max_confluence_risk_pct:
             return self.max_confluence_risk_pct
 
-        return max(self.choppy_risk_pct, min(self.default_risk_pct, kelly_pct if kelly_pct > 0 else self.default_risk_pct))
+        return max(
+            self.choppy_risk_pct,
+            min(self.default_risk_pct, kelly_pct if kelly_pct > 0 else self.default_risk_pct),
+        )
 
     def _log_decision(
         self,
@@ -311,31 +314,29 @@ class InstitutionalRiskEngine:
         open_positions: Optional[List[Dict]] = None,
         correlation_matrix: Optional[Dict[str, float]] = None,
         horizon_mode: str = "INTRADAY",
+        log_to_db: bool = True,
     ) -> Dict:
         symbol_clean = symbol.upper().strip()
         dir_clean = direction.upper().strip()
         open_positions = open_positions or []
         correlation_matrix = correlation_matrix or {}
 
-        if dir_clean not in ["BUY", "SELL"]:
-            msg = f"DITOLAK: Arah sinyal tidak valid ({direction})."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
+        def _reject(msg: str) -> Dict:
+            if log_to_db:
+                self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+
+        if dir_clean not in ["BUY", "SELL"]:
+            return _reject(f"DITOLAK: Arah sinyal tidak valid ({direction}).")
 
         if stop_loss <= 0 or entry_price <= 0 or take_profit_final <= 0:
-            msg = "DITOLAK: Entry, Hard Stop-Loss, dan Take-Profit wajib > 0 (atau WAIT_STRUCTURE)."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject("DITOLAK: Entry, Hard Stop-Loss, dan Take-Profit wajib > 0 (atau WAIT_STRUCTURE).")
 
         if dir_clean == "BUY" and not (stop_loss < entry_price < take_profit_final):
-            msg = "DITOLAK: Struktur harga BUY tidak valid (wajib SL < Entry < TP)."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject("DITOLAK: Struktur harga BUY tidak valid (wajib SL < Entry < TP).")
 
         if dir_clean == "SELL" and not (take_profit_final < entry_price < stop_loss):
-            msg = "DITOLAK: Struktur harga SELL tidak valid (wajib TP < Entry < SL)."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject("DITOLAK: Struktur harga SELL tidak valid (wajib TP < Entry < SL).")
 
         dd_state = self.update_and_check_daily_drawdown(account_balance)
         if dd_state.get("kill_switch_active"):
@@ -344,67 +345,48 @@ class InstitutionalRiskEngine:
                 f"mencapai batas {self.max_daily_drawdown_pct}%. Sistem hibernasi."
             )
             logger.critical(msg)
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(msg)
 
         news_state = self.check_tier1_usd_news()
         if news_state.get("blocked"):
             msg = f"CIRCUIT BREAKER BERITA: Rilis High-Impact USD aktif {news_state.get('events')}."
             logger.warning(msg)
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(msg)
 
         if abs(z_score_h1) >= 2.5 and horizon_mode.upper() in ("SCALP", "INTRADAY"):
             msg = f"SPIKE GUARD: Z-Score H1 ekstrem ({z_score_h1}), tunda entry jangka pendek."
             logger.warning(msg)
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(msg)
 
         quota = self.get_quota_usage()
         if quota["session_remaining"] <= 0:
-            msg = f"BATAS SESI ({quota['session_name']}): Kuota {self.max_entries_per_session} entry habis."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(f"BATAS SESI ({quota['session_name']}): Kuota {self.max_entries_per_session} entry habis.")
 
         if quota["daily_remaining"] <= 0:
-            msg = f"BATAS HARIAN: Kuota {self.max_entries_per_day} entry hari ini habis."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(f"BATAS HARIAN: Kuota {self.max_entries_per_day} entry hari ini habis.")
 
         if not (1 <= layers <= self.max_layers_per_setup):
-            msg = f"BATAS LAYER: Jumlah layer ({layers}) di luar rentang 1-{self.max_layers_per_setup}."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(f"BATAS LAYER: Jumlah layer ({layers}) di luar rentang 1-{self.max_layers_per_setup}.")
 
         max_allowed_spread = self.max_spread_btc if "BTC" in symbol_clean else self.max_spread_xau
         if spread_pips > max_allowed_spread:
-            msg = f"FILTER SPREAD: Spread {symbol_clean} ({spread_pips} pips) > batas {max_allowed_spread} pips."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(f"FILTER SPREAD: Spread {symbol_clean} ({spread_pips} pips) > batas {max_allowed_spread} pips.")
 
         for pos in open_positions:
             existing_sym = str(pos.get("symbol", "")).upper()
             corr_val = abs(float(correlation_matrix.get(existing_sym, 0.0)))
             if existing_sym != symbol_clean and corr_val > 0.80:
-                msg = f"FILTER KORELASI: {symbol_clean} berkorelasi {corr_val:.2f} (>0.80) dengan posisi aktif {existing_sym}."
-                self._log_decision(symbol_clean, dir_clean, False, msg)
-                return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+                return _reject(
+                    f"FILTER KORELASI: {symbol_clean} berkorelasi {corr_val:.2f} (>0.80) dengan posisi aktif {existing_sym}."
+                )
 
         sl_distance = abs(entry_price - stop_loss)
         tp_distance = abs(take_profit_final - entry_price)
         rr_ratio = round(tp_distance / sl_distance, 2) if sl_distance > 0 else 0.0
 
-        horizon_min_rr_map = {
-            "SCALP": self.min_rr_ratio,
-            "INTRADAY": max(self.min_rr_ratio, 3.0),
-            "SWING": 4.0,
-            "HOLD": 5.0,
-        }
-        req_min_rr = horizon_min_rr_map.get(horizon_mode.upper(), self.min_rr_ratio)
+        req_min_rr = self.min_rr_ratio
         if rr_ratio < req_min_rr:
-            msg = f"FILTER R:R [{horizon_mode}]: Risk/Reward ({rr_ratio}) di bawah minimum ({req_min_rr})."
-            self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
+            return _reject(f"FILTER R:R [{horizon_mode}]: Risk/Reward ({rr_ratio}) di bawah minimum ({req_min_rr}).")
 
         risk_pct = self.calculate_dynamic_risk_pct(
             win_rate=historical_win_rate,
@@ -423,30 +405,31 @@ class InstitutionalRiskEngine:
             lot_per_layer = max(0.01, round(raw_lot, 2))
 
         sign = 1.0 if dir_clean == "BUY" else -1.0
-        tp1 = round(entry_price + sign * (sl_distance * 1.5), 4)
-        tp2 = round(entry_price + sign * (sl_distance * 2.5), 4)
-        tp3 = round(take_profit_final, 4)
-        breakeven_sl = round(entry_price + sign * (pip_size * 1.0), 4)
+        tp1 = round(entry_price + sign * (sl_distance * 1.5), 2)
+        tp2 = round(entry_price + sign * (sl_distance * 2.5), 2)
+        tp3 = round(take_profit_final, 2)
+        breakeven_sl = round(entry_price + sign * (pip_size * 1.0), 2)
 
         msg = (
             f"APPROVED [{horizon_mode} | {quota['session_name']}]: Risk {risk_pct}% (${total_risk_usd:.2f}) | "
             f"{layers} layer x {lot_per_layer} lot | R:R 1:{rr_ratio}"
         )
         logger.info(msg)
-        self._log_decision(
-            symbol_clean,
-            dir_clean,
-            True,
-            msg,
-            risk_pct=risk_pct,
-            lot_per_layer=lot_per_layer,
-            layers=layers,
-            entry_price=entry_price,
-            stop_loss=stop_loss,
-            tp1=tp1,
-            tp2=tp2,
-            tp3=tp3,
-        )
+        if log_to_db:
+            self._log_decision(
+                symbol_clean,
+                dir_clean,
+                True,
+                msg,
+                risk_pct=risk_pct,
+                lot_per_layer=lot_per_layer,
+                layers=layers,
+                entry_price=entry_price,
+                stop_loss=stop_loss,
+                tp1=tp1,
+                tp2=tp2,
+                tp3=tp3,
+            )
 
         return {
             "approved": True,
@@ -460,7 +443,7 @@ class InstitutionalRiskEngine:
             "layers": layers,
             "lot_per_layer": lot_per_layer,
             "rr_ratio": rr_ratio,
-            "stop_loss": round(stop_loss, 4),
+            "stop_loss": round(stop_loss, 2),
             "breakeven_sl_after_tp1": breakeven_sl,
             "take_profits": {
                 "TP1_partial_50pct": tp1,
