@@ -2,7 +2,7 @@ import os
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -37,24 +37,39 @@ class QuantIntelEngine:
             "User-Agent": "QuantAgentLang247/2.0 (Institutional-Research; contact@local.dev)"
         }
 
-    # =========================================================================
-    # 1. KALKULASI MATEMATIS OHLC (DAILY PIVOT, NEW HIGH / NH, NEW LOW / NL)
-    # =========================================================================
+    @staticmethod
+    def _flatten_close_df(raw: pd.DataFrame) -> pd.DataFrame:
+        if raw is None or raw.empty:
+            return pd.DataFrame()
+        if isinstance(raw.columns, pd.MultiIndex):
+            if "Close" in raw.columns.get_level_values(0):
+                return raw["Close"]
+            if "Close" in raw.columns.get_level_values(1):
+                return raw.xs("Close", axis=1, level=1, drop_level=True)
+            return raw.iloc[:, 0:1]
+        return raw["Close"] if "Close" in raw.columns else raw
+
+    @staticmethod
+    def _normalize_single_ohlc(df: pd.DataFrame) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()
+        work = df.copy()
+        if isinstance(work.columns, pd.MultiIndex):
+            work.columns = [str(c[0]).strip() for c in work.columns]
+        work = work.loc[:, ~work.columns.duplicated()]
+        return work
+
     def calculate_ohlc_levels(self, df: pd.DataFrame) -> Dict[str, Any]:
-        """
-        Menghitung konstanta X, New High (NH / Resisten), dan New Low (NL / Support)
-        berdasarkan candle harian terakhir yang sudah tutup (completed daily bar).
-        """
-        if df is None or len(df) < 2:
+        work = self._normalize_single_ohlc(df)
+        if work.empty or len(work) < 2:
             return {"status": "INSUFFICIENT_DATA"}
 
-        # Gunakan candle kemarin (-2) jika candle hari ini (-1) masih berjalan
-        prev = df.iloc[-2]
+        prev = work.iloc[-2]
         o = float(prev["Open"])
         h = float(prev["High"])
         l = float(prev["Low"])
         c = float(prev["Close"])
-        live_price = float(df.iloc[-1]["Close"])
+        live_price = float(work.iloc[-1]["Close"])
 
         if c < o:
             candle_regime = "BEAR"
@@ -66,8 +81,8 @@ class QuantIntelEngine:
             candle_regime = "DOJI"
             x_val = (h + l + (2.0 * c)) / 2.0
 
-        new_high = x_val - l  # Zona optimal Sell Limit (Premium)
-        new_low = x_val - h   # Zona optimal Buy Limit (Discount)
+        new_high = x_val - l
+        new_low = x_val - h
         pivot_mid = (new_high + new_low) / 2.0
 
         if live_price > new_high:
@@ -95,17 +110,12 @@ class QuantIntelEngine:
             "spatial_status": regime_shift,
         }
 
-    # =========================================================================
-    # 2. GARCH(1,1) CONDITIONAL VOLATILITY & CVaR (95% / 99%)
-    # =========================================================================
     def calculate_garch_and_cvar(
         self, close_series: pd.Series, annual_factor: int = 252
     ) -> Dict[str, Any]:
-        """
-        Menghitung volatilitas bersyarat GARCH(1,1) dan Conditional Value at Risk (CVaR)
-        untuk mengukur risiko ekor (tail risk) sebelum menentukan ukuran lot.
-        """
-        prices = close_series.dropna().astype(float)
+        if isinstance(close_series, pd.DataFrame):
+            close_series = close_series.iloc[:, 0]
+        prices = pd.to_numeric(close_series, errors="coerce").dropna().astype(float)
         if len(prices) < 35:
             return {"status": "INSUFFICIENT_DATA"}
 
@@ -149,7 +159,6 @@ class QuantIntelEngine:
         daily_vol = float(np.sqrt(max(next_var, 1e-12)))
         annual_vol = daily_vol * np.sqrt(annual_factor)
 
-        # Historical & GARCH-scaled CVaR (Expected Shortfall)
         var_95 = float(np.percentile(returns, 5))
         var_99 = float(np.percentile(returns, 1))
         tail_95 = returns[returns <= var_95]
@@ -158,7 +167,6 @@ class QuantIntelEngine:
         cvar_95 = float(tail_95.mean()) if len(tail_95) > 0 else var_95
         cvar_99 = float(tail_99.mean()) if len(tail_99) > 0 else var_99
 
-        # Klasifikasi rezim volatilitas
         hist_daily_vol = float(np.std(returns, ddof=1))
         vol_ratio = daily_vol / max(hist_daily_vol, 1e-9)
         if vol_ratio >= 1.35 or abs(cvar_99) >= 0.045:
@@ -183,9 +191,6 @@ class QuantIntelEngine:
             "volatility_regime": vol_regime,
         }
 
-    # =========================================================================
-    # 3. FILTER KORELASI INTERMARKET (DXY, US02Y, US10Y, S&P500, NASDAQ100)
-    # =========================================================================
     def _fetch_fred_latest(self, series_id: str) -> Optional[float]:
         if not self.fred_api_key:
             return None
@@ -207,16 +212,12 @@ class QuantIntelEngine:
     def get_intermarket_correlation(
         self, period: str = "6mo", window: int = 20
     ) -> Dict[str, Any]:
-        """
-        Menghitung korelasi rolling 20-hari antara XAUUSD & BTCUSD terhadap
-        DXY, US02Y, US10Y, S&P500, dan NASDAQ100 via Yahoo Finance (+ FRED fallback).
-        """
         tickers = {
             "XAUUSD": "GC=F",
             "BTCUSD": "BTC-USD",
             "DXY": "DX-Y.NYB",
-            "US02Y": "^IRX",   # Proxy yield jangka pendek AS (13-wk T-Bill) jika DGS2 tidak tersedia
-            "US10Y": "^TNX",   # Yield Obligasi AS 10 Tahun
+            "US02Y": "^IRX",
+            "US10Y": "^TNX",
             "SP500": "^GSPC",
             "NASDAQ100": "^IXIC",
         }
@@ -232,11 +233,10 @@ class QuantIntelEngine:
             if raw is None or raw.empty:
                 return {"status": "YF_DOWNLOAD_EMPTY"}
 
-            close_df = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw
+            close_df = self._flatten_close_df(raw)
             inv_map = {v: k for k, v in tickers.items()}
             close_df = close_df.rename(columns=inv_map).ffill().dropna(how="all")
 
-            # Override yield resmi FRED jika tersedia
             fred_2y = self._fetch_fred_latest("DGS2")
             fred_10y = self._fetch_fred_latest("DGS10")
 
@@ -246,7 +246,7 @@ class QuantIntelEngine:
             latest_levels: Dict[str, float] = {}
             daily_changes_pct: Dict[str, float] = {}
             for col in close_df.columns:
-                s = close_df[col].dropna()
+                s = pd.to_numeric(close_df[col], errors="coerce").dropna()
                 if len(s) >= 2:
                     latest_levels[col] = round(float(s.iloc[-1]), 3)
                     chg = ((float(s.iloc[-1]) - float(s.iloc[-2])) / max(abs(float(s.iloc[-2])), 1e-9)) * 100.0
@@ -269,7 +269,6 @@ class QuantIntelEngine:
                     c_val = recent_ret["BTCUSD"].corr(recent_ret[drv])
                     btc_corr[drv] = round(float(c_val), 3) if pd.notna(c_val) else 0.0
 
-            # Penilaian tekanan makro terhadap XAUUSD & BTCUSD
             dxy_chg = daily_changes_pct.get("DXY", 0.0)
             us10y_chg = daily_changes_pct.get("US10Y", 0.0)
             ndx_chg = daily_changes_pct.get("NASDAQ100", 0.0)
@@ -300,15 +299,7 @@ class QuantIntelEngine:
             logger.warning(f"Gagal menghitung korelasi intermarket: {e}")
             return {"status": "ERROR", "detail": str(e)}
 
-    # =========================================================================
-    # 4. CFTC COT (COMMITMENTS OF TRADERS) - PUBLIC SOCRATA API (GRATIS)
-    # =========================================================================
     def fetch_cftc_cot(self, commodity_keyword: str = "GOLD") -> Dict[str, Any]:
-        """
-        Mengambil laporan mingguan resmi CFTC Legacy Futures Only (dataset 6dca-aqww)
-        secara gratis tanpa API key untuk membaca posisi Non-Commercial (Big Speculators)
-        vs Commercial (Hedgers).
-        """
         url = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
         params = {
             "$where": f"upper(market_and_exchange_names) like '%{commodity_keyword.upper()}%'",
@@ -363,14 +354,7 @@ class QuantIntelEngine:
             logger.warning(f"Gagal mengambil data CFTC COT ({commodity_keyword}): {e}")
             return {"status": "ERROR", "detail": str(e)}
 
-    # =========================================================================
-    # 5. DEFILLAMA STABLECOIN LIQUIDITY FLOW (PUBLIC API GRATIS)
-    # =========================================================================
     def fetch_defillama_stablecoin_flow(self) -> Dict[str, Any]:
-        """
-        Mengambil data total kapitalisasi stablecoin global & perubahan arus dana 7 hari
-        dari DeFiLlama Public API (tanpa API key).
-        """
         url = "https://stablecoins.llama.fi/stablecoincharts/all"
         try:
             resp = requests.get(url, headers=self.headers, timeout=self.timeout)
@@ -406,29 +390,24 @@ class QuantIntelEngine:
             logger.warning(f"Gagal mengambil data DeFiLlama Stablecoins: {e}")
             return {"status": "ERROR", "detail": str(e)}
 
-    # =========================================================================
-    # AGREGATOR UTAMA UNTUK XAUUSD & BTCUSDT
-    # =========================================================================
     def run_full_quant_scan(self) -> Dict[str, Any]:
-        """Menjalankan seluruh pemindaian kuantitatif Tahap 2 secara terpadu."""
-        xau_hist = yf.download("GC=F", period="6mo", interval="1d", progress=False, auto_adjust=True)
-        btc_hist = yf.download("BTC-USD", period="6mo", interval="1d", progress=False, auto_adjust=True)
-
-        if isinstance(xau_hist.columns, pd.MultiIndex):
-            xau_hist.columns = xau_hist.columns.get_level_values(0)
-        if isinstance(btc_hist.columns, pd.MultiIndex):
-            btc_hist.columns = btc_hist.columns.get_level_values(0)
+        xau_hist = self._normalize_single_ohlc(
+            yf.download("GC=F", period="6mo", interval="1d", progress=False, auto_adjust=True)
+        )
+        btc_hist = self._normalize_single_ohlc(
+            yf.download("BTC-USD", period="6mo", interval="1d", progress=False, auto_adjust=True)
+        )
 
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "xauusd": {
                 "ohlc_strategy": self.calculate_ohlc_levels(xau_hist),
-                "garch_cvar_risk": self.calculate_garch_and_cvar(xau_hist["Close"], annual_factor=252),
+                "garch_cvar_risk": self.calculate_garch_and_cvar(xau_hist["Close"], annual_factor=252) if "Close" in xau_hist.columns else {"status": "NO_CLOSE"},
                 "cftc_cot": self.fetch_cftc_cot("GOLD"),
             },
             "btcusdt": {
                 "ohlc_strategy": self.calculate_ohlc_levels(btc_hist),
-                "garch_cvar_risk": self.calculate_garch_and_cvar(btc_hist["Close"], annual_factor=365),
+                "garch_cvar_risk": self.calculate_garch_and_cvar(btc_hist["Close"], annual_factor=365) if "Close" in btc_hist.columns else {"status": "NO_CLOSE"},
                 "cftc_cot": self.fetch_cftc_cot("BITCOIN"),
                 "defillama_liquidity": self.fetch_defillama_stablecoin_flow(),
             },
