@@ -361,7 +361,6 @@ class InstitutionalSMCAlphaEngine:
 
         absorption = (vol_zscore >= 1.2) and ((body / rng) < 0.35)
 
-        # Price Action Pattern Recognition (Engulfing / Pinbar Rejection)
         pa_signal = "NEUTRAL"
         if last["close"] > last["open"] and prev["close"] < prev["open"] and last["close"] >= prev["open"] and last["open"] <= prev["close"]:
             pa_signal = "BULLISH_ENGULFING"
@@ -382,15 +381,6 @@ class InstitutionalSMCAlphaEngine:
         }
 
     def _extract_unmitigated_pois(self, scan_bars: list[dict], atr: float, tf_name: str) -> dict:
-        """
-        Memindai hingga 80 candle untuk menemukan seluruh POI struktural riil yang BELUM ditembus:
-        - Unmitigated Demand / Bullish Order Block
-        - Unmitigated Supply / Bearish Order Block
-        - Breaker Block (Failed OB yang berubah polaritas setelah MSS)
-        - Unmitigated Fair Value Gap (FVG Bullish & Bearish)
-        - RBS / SBR Structural Polarity Flip
-        - Dealing Range Equilibrium (50%) & Fibonacci OTE (0.618 - 0.705 - 0.786)
-        """
         last_close = scan_bars[-1]["close"]
         bull_pois = []
         bear_pois = []
@@ -402,7 +392,6 @@ class InstitutionalSMCAlphaEngine:
             imp_body = abs(c_imp["close"] - c_imp["open"])
             after_slice = scan_bars[i + 1 :]
 
-            # 1. Unmitigated Bullish Order Block / Demand
             if c_imp["close"] > c_imp["open"] and imp_body >= max(atr * 1.05, 1e-6):
                 zone_top = max(c_base["open"], c_base["close"])
                 zone_bot = c_base["low"]
@@ -419,7 +408,6 @@ class InstitutionalSMCAlphaEngine:
                         }
                     )
                 elif min_after < zone_bot and last_close < zone_bot:
-                    # Failed Bullish OB -> Bearish Breaker Block!
                     entry_px = round((zone_top + zone_bot) / 2.0, 2)
                     bear_pois.append(
                         {
@@ -431,7 +419,6 @@ class InstitutionalSMCAlphaEngine:
                         }
                     )
 
-            # 2. Unmitigated Bullish FVG
             if c_next["low"] > c_base["high"]:
                 fvg_top = c_next["low"]
                 fvg_bot = c_base["high"]
@@ -448,7 +435,6 @@ class InstitutionalSMCAlphaEngine:
                         }
                     )
 
-            # 3. Unmitigated Bearish Order Block / Supply
             if c_imp["close"] < c_imp["open"] and imp_body >= max(atr * 1.05, 1e-6):
                 zone_bot = min(c_base["open"], c_base["close"])
                 zone_top = c_base["high"]
@@ -465,7 +451,6 @@ class InstitutionalSMCAlphaEngine:
                         }
                     )
                 elif max_after > zone_top and last_close > zone_top:
-                    # Failed Bearish OB -> Bullish Breaker Block!
                     entry_px = round((zone_top + zone_bot) / 2.0, 2)
                     bull_pois.append(
                         {
@@ -477,7 +462,6 @@ class InstitutionalSMCAlphaEngine:
                         }
                     )
 
-            # 4. Unmitigated Bearish FVG
             if c_next["high"] < c_base["low"]:
                 fvg_top = c_base["low"]
                 fvg_bot = c_next["high"]
@@ -494,7 +478,6 @@ class InstitutionalSMCAlphaEngine:
                         }
                     )
 
-        # 5. RBS / SBR Structural Flip & Real Swing Fib OTE 0.705
         mid_idx = len(scan_bars) // 2
         early_high = max(b["high"] for b in scan_bars[:mid_idx])
         early_low = min(b["low"] for b in scan_bars[:mid_idx])
@@ -549,7 +532,6 @@ class InstitutionalSMCAlphaEngine:
                 }
             )
 
-        # Unswept EQH / EQL Liquidity Pools
         tol = max(atr * 0.25, last_close * 0.0005)
         eqh_pool, eql_pool = 0.0, 0.0
         highs = [b["high"] for b in scan_bars[:-1]]
@@ -628,7 +610,6 @@ class InstitutionalSMCAlphaEngine:
         active_strategy_tag = "Strat-2: MCP Pullback"
         sweep_tag = "BOS + Structural POI"
 
-        # 1. Strat-1: Institutional Order Flow + Liquidity Sweep + MSS
         if last_low < prev_low and last_close > prev_low:
             bias = "BULLISH"
             has_sweep_mss = True
@@ -639,18 +620,16 @@ class InstitutionalSMCAlphaEngine:
             has_sweep_mss = True
             active_strategy_tag = "Strat-1: Orderflow + BSL Sweep"
             sweep_tag = "BSL Sweep + Bearish MSS" + (" + Absorption" if qf["absorption"] else "")
-        # 2. Strat-3: AI-Enhanced Breakout with Volume Confirmation (Close tembus + Vol Z-Score >= 1.5 + CVD searah)
         elif last_close > prev_high and qf["vol_zscore"] >= 1.5 and qf["cvd"] > 0:
             bias = "BULLISH"
             has_vol_breakout = True
             active_strategy_tag = f"Strat-3: Vol Breakout (Z={qf['vol_zscore']})"
-            sweep_tag = f"Bullish Volume Breakout + Positive CVD"
+            sweep_tag = "Bullish Volume Breakout + Positive CVD"
         elif last_close < prev_low and qf["vol_zscore"] >= 1.5 and qf["cvd"] < 0:
             bias = "BEARISH"
             has_vol_breakout = True
             active_strategy_tag = f"Strat-3: Vol Breakout (Z={qf['vol_zscore']})"
-            sweep_tag = f"Bearish Volume Breakout + Negative CVD"
-        # 3. Strat-2: Multi-Timeframe Confluence Pullback (MCP)
+            sweep_tag = "Bearish Volume Breakout + Negative CVD"
         elif (ema_fast > ema_slow and last_close >= qf["vwap"]) or (qf["cvd"] > 0 and last_close > recent[0]["close"]):
             bias = "BULLISH"
             active_strategy_tag = f"Strat-2: MCP Bullish ({pois['dealing_zone']})"
@@ -737,7 +716,7 @@ class InstitutionalSMCAlphaEngine:
                 for poi in pool:
                     px = poi["price"]
                     dist = (live_price - px) if is_buy else (px - live_price)
-                    min_dist = -(tf_stats["M5"]["atr"] * 0.5) if horizon_mode in ("SCALP", "INTRADAY") else 0.0
+                    min_dist = -(tf_stats.get("M5", {}).get("atr", 0.0) * 0.5) if horizon_mode in ("SCALP", "INTRADAY") else 0.0
                     if min_dist <= dist <= max_pullback:
                         candidates.append((poi["priority"], abs(dist), poi))
 
@@ -1052,7 +1031,6 @@ class InstitutionalSMCAlphaEngine:
             ),
             "SWING (M1-M5-M15-M30-H1-H4-D1-W1)": swing_setup,
             "HOLD / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)": hold_setup,
-            # Alias kompatibilitas mundur agar modul lama (main.py / web_bridge.py / critical_thinking_engine.py) tetap jalan
             "SWING / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)": hold_setup if hold_setup.get("poi_verified") else swing_setup,
         }
 
