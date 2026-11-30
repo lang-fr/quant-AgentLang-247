@@ -25,10 +25,10 @@ def clean_plain_text(text: str) -> str:
 
 class FlagshipAIRouter:
     """
-    Router AI Multi-Provider & Multi-Tier untuk quant-AgentLang-247 (Additive v2.9):
+    Router AI Multi-Provider & Multi-Tier untuk quant-AgentLang-247:
     1. Gemini 4 Hydrogen via Interactions API (/v1beta/interactions) + fallback generateContent
     2. Anthropic Claude (env ANTHROPIC_MODEL -> claude-sonnet-5-5 -> claude-sonnet-4-6)
-    3. Groq Backup (llama-3.3-70b-versatile via GROQ_API_KEY)
+    3. Groq Backup (llama-3.3-70b-versatile -> llama-3.1-8b-instant via GROQ_API_KEY)
     """
 
     def __init__(
@@ -51,13 +51,14 @@ class FlagshipAIRouter:
         self.setup_engine = "Quant Deterministic Engine"
         self.analysis_engine = "Quant Deterministic Engine"
         self.last_status = "IDLE"
+        self.last_route_log: Dict[str, str] = {}
 
     def _post_gemini_interactions(
         self, model_name: str, prompt: str, system_instruction: str = "", use_thinking: bool = True
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], int]:
         """Jalur resmi Interactions API (/v1beta/interactions) untuk seri gemini-4-hydrogen."""
         if not self.gemini_api_key or not model_name:
-            return None
+            return None, 0
 
         url = f"https://generativelanguage.googleapis.com/v1beta/interactions?key={self.gemini_api_key}"
         payload: Dict[str, Any] = {
@@ -77,13 +78,16 @@ class FlagshipAIRouter:
         try:
             resp = requests.post(url, json=payload, timeout=self.timeout)
             if resp.status_code >= 400:
-                logger.warning(f"Gemini Interactions [{model_name}] HTTP {resp.status_code}: {resp.text[:200]}")
-                return None
+                err_msg = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                self.last_route_log[model_name] = err_msg
+                logger.warning(f"Gemini Interactions [{model_name}] {err_msg}")
+                return None, resp.status_code
 
             data = resp.json()
             if data.get("output_text"):
                 self.last_status = f"OK:{model_name}:interactions"
-                return clean_plain_text(data["output_text"])
+                self.last_route_log[model_name] = "OK (Interactions API)"
+                return clean_plain_text(data["output_text"]), 200
 
             texts: List[str] = []
             for block in (data.get("outputs") or data.get("steps") or []):
@@ -97,16 +101,18 @@ class FlagshipAIRouter:
 
             if texts:
                 self.last_status = f"OK:{model_name}:interactions"
-                return clean_plain_text("\n".join(texts))
+                self.last_route_log[model_name] = "OK (Interactions API)"
+                return clean_plain_text("\n".join(texts)), 200
         except Exception as e:
+            self.last_route_log[model_name] = str(e)[:120]
             logger.warning(f"Gemini Interactions [{model_name}] error: {e}")
-        return None
+        return None, 0
 
     def _post_gemini(
         self, model_name: str, prompt: str, system_instruction: str = "", use_thinking: bool = True
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], int]:
         if not self.gemini_api_key or not model_name:
-            return None
+            return None, 0
 
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -125,8 +131,11 @@ class FlagshipAIRouter:
         try:
             resp = requests.post(url, json=payload, timeout=self.timeout)
             if resp.status_code >= 400:
-                logger.warning(f"Gemini [{model_name}] HTTP {resp.status_code}: {resp.text[:200]}")
-                return None
+                err_msg = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                self.last_route_log[model_name] = err_msg
+                logger.warning(f"Gemini [{model_name}] {err_msg}")
+                return None, resp.status_code
+
             data = resp.json()
             candidates = data.get("candidates") or []
             if candidates:
@@ -136,47 +145,61 @@ class FlagshipAIRouter:
                     texts = [p.get("text", "") for p in parts if p.get("text")]
                 if texts:
                     self.last_status = f"OK:{model_name}"
-                    return clean_plain_text("\n".join(texts))
+                    self.last_route_log[model_name] = "OK (generateContent)"
+                    return clean_plain_text("\n".join(texts)), 200
         except Exception as e:
+            self.last_route_log[model_name] = str(e)[:120]
             logger.warning(f"Gemini [{model_name}] error: {e}")
-        return None
+        return None, 0
 
     def _call_gemini_cascade(self, prompt: str, system_instruction: str = "") -> Tuple[Optional[str], str]:
         if not self.gemini_api_key:
             return None, ""
 
-        # 1. Prioritaskan Interactions API untuk gemini-4-hydrogen & model utama dari env
-        primary_models = []
+        primary_models: List[str] = []
         for m in [self.gemini_model, "gemini-4-hydrogen"]:
             if m and m not in primary_models:
                 primary_models.append(m)
 
+        # 1. Prioritaskan Interactions API untuk seri Gemini 4
         for model_name in primary_models:
             for think_on in (True, False):
-                res = self._post_gemini_interactions(model_name, prompt, system_instruction, use_thinking=think_on)
+                res, code = self._post_gemini_interactions(
+                    model_name, prompt, system_instruction, use_thinking=think_on
+                )
                 if res:
                     label = f"{model_name} ({self.gemini_effort})" if think_on else model_name
                     return res, label
+                if code in (401, 403, 404, 429):
+                    break
 
-        # 2. Fallback ke generateContent untuk model utama & seri Flash
-        tried: List[Tuple[str, bool]] = []
-        for m in primary_models + ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]:
-            if (m, True) not in tried:
-                tried.append((m, True))
-                tried.append((m, False))
+        # 2. Fallback ke generateContent untuk seri Flash
+        fallback_models = primary_models + [
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash",
+        ]
+        seen_models = set()
+        for model_name in fallback_models:
+            if model_name in seen_models:
+                continue
+            seen_models.add(model_name)
+            for think_on in (True, False):
+                res, code = self._post_gemini(model_name, prompt, system_instruction, use_thinking=think_on)
+                if res:
+                    label = f"{model_name} ({self.gemini_effort})" if think_on else model_name
+                    return res, label
+                if code in (401, 403, 404, 429):
+                    break
 
-        for model_name, think_on in tried:
-            res = self._post_gemini(model_name, prompt, system_instruction, use_thinking=think_on)
-            if res:
-                label = f"{model_name} ({self.gemini_effort})" if think_on else model_name
-                return res, label
         return None, ""
 
     def _post_anthropic(
         self, model_name: str, prompt: str, system_instruction: str = "", use_effort: bool = False
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], int]:
         if not self.anthropic_api_key or not model_name:
-            return None
+            return None, 0
 
         url = "https://api.anthropic.com/v1/messages"
         headers = {
@@ -197,17 +220,22 @@ class FlagshipAIRouter:
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
             if resp.status_code >= 400:
-                logger.warning(f"Anthropic [{model_name}] HTTP {resp.status_code}: {resp.text[:200]}")
-                return None
+                err_msg = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                self.last_route_log[model_name] = err_msg
+                logger.warning(f"Anthropic [{model_name}] {err_msg}")
+                return None, resp.status_code
+
             data = resp.json()
             content = data.get("content") or []
             texts = [c.get("text", "") for c in content if c.get("type") == "text"]
             if texts:
                 self.last_status = f"OK:{model_name}"
-                return clean_plain_text("\n".join(texts))
+                self.last_route_log[model_name] = "OK (Anthropic Messages)"
+                return clean_plain_text("\n".join(texts)), 200
         except Exception as e:
+            self.last_route_log[model_name] = str(e)[:120]
             logger.warning(f"Anthropic [{model_name}] error: {e}")
-        return None
+        return None, 0
 
     def _call_anthropic_cascade(self, prompt: str, system_instruction: str = "") -> Tuple[Optional[str], str]:
         if not self.anthropic_api_key:
@@ -222,10 +250,12 @@ class FlagshipAIRouter:
                 tried.append((m, False))
 
         for model_name, eff_on in tried:
-            res = self._post_anthropic(model_name, prompt, system_instruction, use_effort=eff_on)
+            res, code = self._post_anthropic(model_name, prompt, system_instruction, use_effort=eff_on)
             if res:
                 label = f"{model_name} ({self.anthropic_effort})" if eff_on else model_name
                 return res, label
+            if code in (401, 403, 429):
+                break
         return None, ""
 
     def _call_groq_backup(self, prompt: str, system_instruction: str = "") -> Tuple[Optional[str], str]:
@@ -240,26 +270,56 @@ class FlagshipAIRouter:
         if system_instruction:
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": prompt})
-        payload = {
-            "model": "llama-3.3-70b-versatile",
-            "messages": messages,
-            "temperature": 0.25,
-            "max_tokens": 1800,
-        }
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
-            if resp.status_code >= 400:
-                return None, ""
-            data = resp.json()
-            choices = data.get("choices") or []
-            if choices:
-                text = choices[0].get("message", {}).get("content", "").strip()
-                if text:
-                    self.last_status = "OK:groq"
-                    return clean_plain_text(text), "llama-3.3-70b-versatile (Groq)"
-        except Exception:
-            pass
+
+        for groq_model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+            payload = {
+                "model": groq_model,
+                "messages": messages,
+                "temperature": 0.25,
+                "max_tokens": 1800,
+            }
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
+                if resp.status_code >= 400:
+                    self.last_route_log[groq_model] = f"HTTP {resp.status_code}: {resp.text[:120]}"
+                    continue
+                data = resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    text = choices[0].get("message", {}).get("content", "").strip()
+                    if text:
+                        self.last_status = f"OK:groq:{groq_model}"
+                        self.last_route_log[groq_model] = "OK (Groq LPU)"
+                        return clean_plain_text(text), f"{groq_model} (Groq)"
+            except Exception as e:
+                self.last_route_log[groq_model] = str(e)[:120]
+                continue
         return None, ""
+
+    def probe_gemini(self) -> Tuple[bool, str]:
+        if not self.gemini_api_key:
+            return False, "GEMINI_API_KEY belum diisi"
+        res, label = self._call_gemini_cascade("Balas hanya kata: OK")
+        if res:
+            return True, f"Aktif ({label})"
+        detail = next(iter(self.last_route_log.values()), "Kuota habis / endpoint tidak merespons")
+        return False, detail
+
+    def probe_anthropic(self) -> Tuple[bool, str]:
+        if not self.anthropic_api_key:
+            return False, "ANTHROPIC_API_KEY belum diisi"
+        res, label = self._call_anthropic_cascade("Balas hanya kata: OK")
+        if res:
+            return True, f"Aktif ({label})"
+        return False, self.last_route_log.get(self.anthropic_model, "Gagal terhubung ke Anthropic")
+
+    def probe_groq(self) -> Tuple[bool, str]:
+        if not self.groq_api_key:
+            return False, "GROQ_API_KEY belum diisi"
+        res, label = self._call_groq_backup("Balas hanya kata: OK")
+        if res:
+            return True, f"Aktif ({label})"
+        return False, self.last_route_log.get("llama-3.3-70b-versatile", "Gagal terhubung ke Groq")
 
     def generate(
         self,
@@ -268,7 +328,6 @@ class FlagshipAIRouter:
         prefer_deep_reasoning: bool = False,
         role: str = "analysis",
     ) -> str:
-        # Gemini 4 Hydrogen diprioritaskan pertama, diikuti Claude dan Groq
         order = [self._call_gemini_cascade, self._call_anthropic_cascade, self._call_groq_backup]
 
         for fn in order:
@@ -280,9 +339,17 @@ class FlagshipAIRouter:
                     self.analysis_engine = engine_label
                 return clean_plain_text(res)
 
+        if role == "setup":
+            self.setup_engine = "Quant Deterministic Engine"
+        else:
+            self.analysis_engine = "Quant Deterministic Engine"
         return (
             "Setup divalidasi oleh konfluensi MTF, zona OTE Fibonacci, dan struktur SMC/Orderflow."
         )
+
+    def generate_with_flagship_cascade(self, prompt: str, system_instruction: str = "") -> Tuple[str, str]:
+        text = self.generate(prompt, system_instruction, prefer_deep_reasoning=True, role="analysis")
+        return text, self.analysis_engine
 
     def route(self, prompt: str, system_instruction: str = "", prefer_deep_reasoning: bool = False) -> str:
         return self.generate(prompt, system_instruction, prefer_deep_reasoning=prefer_deep_reasoning)
