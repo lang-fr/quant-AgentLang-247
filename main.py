@@ -30,7 +30,11 @@ from quant_v28_core import (
 )
 from web_bridge import register_webhook_callback, start_web_bridge_in_background
 from quant_derivatives_mm import QuantStatDerivativesMMEngine
-
+from anti_hallucination_guard import (
+    STRICT_GROUNDING_SYSTEM_PROMPT,
+    audit_llm_response_against_facts,
+    handle_grounded_telegram_chat,
+)
 quant_dmm_engine = QuantStatDerivativesMMEngine()
 
 try:
