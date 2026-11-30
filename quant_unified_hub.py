@@ -1,6 +1,5 @@
 import os
 import time
-import json
 import logging
 import datetime
 from typing import Dict, Any, Optional
@@ -58,6 +57,7 @@ class StandaloneLivePriceAdapter:
         else:
             try:
                 import yfinance as yf
+
                 for tkr in ("GC=F", "XAUUSD=X"):
                     hist = yf.Ticker(tkr).history(period="2d", interval="1m")
                     if hist is not None and not hist.empty:
@@ -347,6 +347,7 @@ class QuantUnifiedHub:
                 market_regime=str(regime_info.get("regime", "TRENDING")),
                 z_score_h1=float(regime_info.get("z_score_h1", 0.0)),
                 horizon_mode=h_mode,
+                log_to_db=False,
             )
 
         primary_mode = str(primary_setup.get("horizon_mode", "INTRADAY"))
@@ -372,6 +373,25 @@ class QuantUnifiedHub:
 
         if all_checks_passed and consume_quota_on_approve:
             check_and_consume_session_quota(consume=True)
+            logged_verdict = self.risk_engine.evaluate_trade_signal(
+                symbol=sym_norm,
+                direction=clean_dir,
+                entry_price=float(primary_setup.get("entry", 0.0)),
+                stop_loss=float(primary_setup.get("sl", 0.0)),
+                take_profit_final=float(primary_setup.get("tp3", 0.0)),
+                account_balance=balance,
+                pip_value_per_lot=pip_val,
+                pip_size=pip_size,
+                spread_pips=spread_est,
+                layers=int(risk_verdict.get("layers", 2)),
+                confluence_score=calibrated_score,
+                market_regime=str(regime_info.get("regime", "TRENDING")),
+                z_score_h1=float(regime_info.get("z_score_h1", 0.0)),
+                horizon_mode=primary_mode,
+                log_to_db=True,
+            )
+            if logged_verdict.get("approved"):
+                risk_verdict = logged_verdict
             record_trade_journal(
                 symbol=sym_norm,
                 playbook=playbook_name,
