@@ -1,4 +1,4 @@
-name: AGENT QUANT LANG 24/7 Scheduled Report
+name: AGENT QUANT LANG 24/7
 
 on:
   schedule:
@@ -31,12 +31,17 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           GEMINI_REASONING_EFFORT: ${{ vars.GEMINI_REASONING_EFFORT }}
           ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
           ANTHROPIC_REASONING_EFFORT: ${{ vars.ANTHROPIC_REASONING_EFFORT }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          CMC_API_KEY: ${{ secrets.CMC_API_KEY }}
+          BLOCKWORKS_API_KEY: ${{ secrets.BLOCKWORKS_API_KEY }}
+          BINANCE_API_KEY: ${{ secrets.BINANCE_API_KEY }}
+          BINANCE_SECRET: ${{ secrets.BINANCE_SECRET }}
           BINANCE_TESTNET_API_KEY: ${{ secrets.BINANCE_TESTNET_API_KEY }}
           BINANCE_TESTNET_SECRET: ${{ secrets.BINANCE_TESTNET_SECRET }}
           RUN_MODE: "report"
