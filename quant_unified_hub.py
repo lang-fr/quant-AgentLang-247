@@ -192,6 +192,8 @@ class QuantUnifiedHub:
             extra_warnings.append("XAUUSD_WEEKEND_MARKET_CLOSED")
         if wib_session == "DEAD_ZONE_ROLLOVER":
             extra_warnings.append("DEAD_ZONE_ROLLOVER_02_07_WIB")
+        if active_setup.get("invalidated", False):
+            extra_warnings.append("SETUP_INVALIDATED_SL_BREACHED")
         if not active_setup.get("poi_verified", False):
             extra_warnings.append("NO_VERIFIED_STRUCTURAL_POI")
         if ratio_aligned < 0.60:
@@ -205,6 +207,32 @@ class QuantUnifiedHub:
             "extra_warnings": extra_warnings,
             "additive_pass": len(extra_warnings) == 0,
         }
+
+    @staticmethod
+    def _estimate_dynamic_spread_pips(
+        sym_norm: str,
+        wib_session: str,
+        blackout: bool,
+        three_pillars: Dict[str, Any],
+    ) -> float:
+        mm_spread = float(three_pillars.get("market_making_orderbook", {}).get("spread_bps", 0.0))
+        if sym_norm == "XAUUSD":
+            base_spread = 1.6
+            if "KILLZONE" in wib_session:
+                base_spread = 2.1
+            elif wib_session == "DEAD_ZONE_ROLLOVER":
+                base_spread = 3.4
+            if blackout:
+                base_spread += 2.0
+            return round(base_spread, 2)
+
+        # BTCUSDT: konversi spread_bps atau estimasi dinamis per sesi & news
+        base_btc = max(6.0, mm_spread if mm_spread > 0 else 10.0)
+        if wib_session == "DEAD_ZONE_ROLLOVER":
+            base_btc *= 1.6
+        if blackout:
+            base_btc *= 1.8
+        return round(base_btc, 2)
 
     @staticmethod
     def select_active_playbook(regime_info: Dict[str, Any], quant_stats: Dict[str, Any], wib_session: str) -> str:
@@ -280,7 +308,7 @@ class QuantUnifiedHub:
             ("HOLD", "HOLD / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)"),
         ]:
             cand = setups.get(h_key, {})
-            if cand and cand.get("poi_verified"):
+            if cand and cand.get("poi_verified") and not cand.get("invalidated"):
                 primary_setup = cand
                 break
         if not primary_setup:
@@ -314,11 +342,13 @@ class QuantUnifiedHub:
         calibrated_score = int(critical_audit.get("critical_score", jury_audit.get("final_score", base_score)))
         additive_guard = self.evaluate_additive_market_guards(sym_norm, primary_setup)
 
-        # Kontrak XAUUSD 100 oz: 1 pip ($0.10) = $10.00 per 1.00 lot; BTCUSDT: $1 = $1 per 1 BTC
         pip_size = 0.1 if sym_norm == "XAUUSD" else 1.0
         pip_val = 10.0 if sym_norm == "XAUUSD" else 1.0
-        spread_est = 1.8 if sym_norm == "XAUUSD" else max(
-            1.0, float(three_pillars.get("market_making_orderbook", {}).get("spread_bps", 5.0))
+        spread_est = self._estimate_dynamic_spread_pips(
+            sym_norm=sym_norm,
+            wib_session=additive_guard["wib_session"],
+            blackout=blackout,
+            three_pillars=three_pillars,
         )
 
         horizon_risk_verdicts: Dict[str, Any] = {}
@@ -327,7 +357,13 @@ class QuantUnifiedHub:
             if not h_setup or not h_setup.get("poi_verified"):
                 horizon_risk_verdicts[h_mode] = {
                     "approved": False,
-                    "reason": f"WAIT_STRUCTURE: Belum ada OB/Breaker/FVG/OTE riil untuk {h_mode}.",
+                    "reason": f"WAIT_STRUCTURE: Belum ada 50% CE OB/FVG/OTE riil untuk {h_mode}.",
+                }
+                continue
+            if h_setup.get("invalidated"):
+                horizon_risk_verdicts[h_mode] = {
+                    "approved": False,
+                    "reason": f"INVALIDATED: Harga menembus SL sebelum entry pada {h_mode}.",
                 }
                 continue
             h_dir = "BUY" if "BUY" in str(h_setup.get("direction", "BUY")).upper() else "SELL"
@@ -365,6 +401,7 @@ class QuantUnifiedHub:
         all_checks_passed = (
             smc_ok
             and bool(primary_setup.get("poi_verified", False))
+            and not bool(primary_setup.get("invalidated", False))
             and bool(jury_audit.get("approved_high_prob", False))
             and bool(critical_audit.get("passed", False))
             and bool(risk_verdict.get("approved", False))
@@ -400,7 +437,7 @@ class QuantUnifiedHub:
                 sl_price=float(primary_setup.get("sl", 0.0)),
                 tp_price=float(primary_setup.get("tp3", 0.0)),
                 score=calibrated_score,
-                notes=f"Auto-approved [{primary_mode}] + HybridAlpha + CriticalThinking | {additive_guard['wib_session']}",
+                notes=f"Auto-approved [{primary_mode}] + SniperGuard | {additive_guard['wib_session']}",
             )
 
         return {
@@ -425,6 +462,7 @@ class QuantUnifiedHub:
             "jury_audit": jury_audit,
             "critical_thinking": critical_audit,
             "calibrated_score": calibrated_score,
+            "spread_pips_used": spread_est,
             "risk_verdict": risk_verdict,
             "horizon_risk_verdicts": horizon_risk_verdicts,
             "master_execution_approved": all_checks_passed,
@@ -450,6 +488,7 @@ class QuantUnifiedHub:
         reg = report["regime_and_guards"]
         sent = report["realtime_sentiment"]
         setups = report["smc_bundle"].get("setups", {})
+        q_tel = report["smc_bundle"].get("quant_telemetry", {})
 
         status_badge = (
             "EXECUTE HIGH-PROBABILITY SNIPER LIMIT"
@@ -459,11 +498,12 @@ class QuantUnifiedHub:
 
         lines = [
             f"🏛️ QUANT UNIFIED HUB 360° — {sym}",
-            f"• Waktu: {guard['wib_timestamp']} | Sesi: {guard['wib_session']}",
+            f"• Waktu: {guard['wib_timestamp']} | Sesi: {guard['wib_session']} | Spread Dinamis: {report.get('spread_pips_used', '-')} pips",
             f"• Harga Live: {px} ({src}) | Macro Bias: {report['macro_bias']} | Playbook: {report['active_playbook']}",
+            f"• SMT: {q_tel.get('smt', {}).get('smt_label', '-')} | Killzone Sweep: {q_tel.get('kz', {}).get('asian_sweep', '-')}",
             f"• Status Master: {status_badge}",
             "",
-            "1️⃣ PETA 4 HORIZON HYBRID ALPHA (SMC/ICT + ORDERFLOW + MCP + VOL BREAKOUT):",
+            "1️⃣ PETA 4 HORIZON HYBRID ALPHA (50% CE / OTE + LTF SHIFT + CLOSE/ABSORPTION):",
         ]
 
         for h_mode, h_key in self.HORIZON_KEYS:
