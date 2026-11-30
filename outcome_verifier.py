@@ -1,31 +1,60 @@
 import json
 import sqlite3
 import datetime
+from typing import Any, Optional, Tuple
 import pandas as pd
 import pytz
 import yfinance as yf
 
 
+def _safe_float(val: Any, fallback: float = 0.0) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        cleaned = val.replace(",", " ").replace("|", " ").replace("/", " ").replace("-", " ")
+        for token in cleaned.split():
+            try:
+                num = float(token)
+                if num > 0:
+                    return num
+            except ValueError:
+                continue
+    return fallback
+
+
 class OutcomeVerifierEngine:
     """
-    Memverifikasi hasil riil dari setiap sinyal yang disetujui (APPROVED):
-    - Mengaudit XAUUSD dan BTCUSDT secara terpisah berdasarkan candle SETELAH waktu sinyal dibuat
-    - Menghitung Win Rate historis dan Daily Realized PnL (%) untuk Kill Switch
+    Memverifikasi hasil riil dari setiap sinyal yang disetujui (APPROVED_* & AUTO_EXECUTED_*):
+    - Mengaudit tabel setups_store pada quant_agentlang_247.db berdasarkan candle SETELAH waktu sinyal dibuat
+    - Menghitung Win Rate historis, Total R, dan Daily Realized PnL (%) untuk Kill Switch
     """
 
-    def __init__(self, db_path: str = "quant_cloud_audit.db"):
+    def __init__(self, db_path: str = "quant_agentlang_247.db"):
         self.db_path = db_path
         self.wib = pytz.timezone("Asia/Jakarta")
 
-    def _ensure_columns(self):
+    def _ensure_schema(self):
         conn = sqlite3.connect(self.db_path)
         cur = conn.cursor()
-        cur.execute("PRAGMA table_info(signal_audit_log)")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS setups_store (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_wib TEXT,
+                symbol TEXT,
+                live_price REAL,
+                confluence_score INTEGER,
+                bundle_json TEXT,
+                status TEXT
+            )
+            """
+        )
+        cur.execute("PRAGMA table_info(setups_store)")
         cols = [row[1] for row in cur.fetchall()]
         if "outcome_status" not in cols:
-            cur.execute("ALTER TABLE signal_audit_log ADD COLUMN outcome_status TEXT DEFAULT 'OPEN'")
+            cur.execute("ALTER TABLE setups_store ADD COLUMN outcome_status TEXT DEFAULT 'OPEN'")
         if "realized_r" not in cols:
-            cur.execute("ALTER TABLE signal_audit_log ADD COLUMN realized_r REAL DEFAULT 0.0")
+            cur.execute("ALTER TABLE setups_store ADD COLUMN realized_r REAL DEFAULT 0.0")
         conn.commit()
         conn.close()
 
@@ -42,22 +71,39 @@ class OutcomeVerifierEngine:
         except Exception:
             return pd.DataFrame()
 
-    def _extract_setup(self, asset_dict: dict) -> dict | None:
-        for key in ("INTRADAY (M30-H1-H4)", "INTRADAY (M1-M5-M15-M30-H1-H4)", "SESI / SCALP (M1-M5-M15)"):
-            if key in asset_dict and asset_dict[key]:
-                return asset_dict[key]
+    def _extract_setup(self, bundle: dict, status: str) -> Optional[dict]:
+        setups = bundle.get("setups", {})
+        if not isinstance(setups, dict):
+            return None
+
+        if "SCALP" in status:
+            pref = ("SESI / SCALP (M1-M5-M15)",)
+        elif "SWING" in status:
+            pref = ("SWING / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)",)
+        else:
+            pref = ("INTRADAY (M1-M5-M15-M30-H1-H4)", "INTRADAY (M30-H1-H4)", "SESI / SCALP (M1-M5-M15)")
+
+        for key in pref:
+            if key in setups and setups[key]:
+                return setups[key]
+        for val in setups.values():
+            if isinstance(val, dict) and "entry" in val:
+                return val
         return None
 
-    def _evaluate_single_asset(self, setup: dict, df_after: pd.DataFrame) -> tuple[str, float]:
+    def _evaluate_single_asset(self, setup: Optional[dict], df_after: pd.DataFrame) -> Tuple[str, float]:
         if not setup or df_after.empty:
             return "OPEN", 0.0
 
-        direction = setup.get("direction", "")
-        entry = float(setup["entry"])
-        sl = float(setup["sl"])
-        tp1 = float(setup["tp1"])
-        tp2 = float(setup["tp2"])
-        tp3 = float(setup["tp3"])
+        direction = str(setup.get("direction", "BUY")).upper()
+        entry = _safe_float(setup.get("entry"), 0.0)
+        sl = _safe_float(setup.get("sl"), entry)
+        tp1 = _safe_float(setup.get("tp1"), entry)
+        tp2 = _safe_float(setup.get("tp2"), tp1)
+        tp3 = _safe_float(setup.get("tp3"), tp2)
+
+        if entry <= 0:
+            return "OPEN", 0.0
 
         risk_dist = max(abs(entry - sl), 1e-6)
         r_tp1 = round(abs(tp1 - entry) / risk_dist, 2)
@@ -84,7 +130,7 @@ class OutcomeVerifierEngine:
                     elif lo <= tp1:
                         bep_active = True
                     if bep_active and hi >= entry:
-                        return "BEP_CLOSED", round(r_tp1 * 0.5, 2)
+                        return "BEP_CLOSED", round(max(r_tp1, r_tp2 * 0.5) * 0.5, 2)
             else:
                 if not triggered and lo <= entry:
                     triggered = True
@@ -98,14 +144,24 @@ class OutcomeVerifierEngine:
                     elif hi >= tp1:
                         bep_active = True
                     if bep_active and lo <= entry:
-                        return "BEP_CLOSED", round(r_tp1 * 0.5, 2)
+                        return "BEP_CLOSED", round(max(r_tp1, r_tp2 * 0.5) * 0.5, 2)
 
         if bep_active:
             return "TP1_HIT_BEP_ACTIVE", r_tp1
         return "OPEN", 0.0
 
-    def verify_all_approved_setups(self) -> dict:
-        self._ensure_columns()
+    def _parse_wib_timestamp(self, ts_str: str) -> Optional[datetime.datetime]:
+        clean = str(ts_str).replace("WIB", "").strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                naive = datetime.datetime.strptime(clean, fmt)
+                return self.wib.localize(naive)
+            except ValueError:
+                continue
+        return None
+
+    def verify_all_pending_and_approved(self) -> dict:
+        self._ensure_schema()
         xau_df = self._get_history_df("GC=F")
         btc_df = self._get_history_df("BTC-USD")
 
@@ -113,44 +169,35 @@ class OutcomeVerifierEngine:
         cur = conn.cursor()
         cur.execute(
             """
-            SELECT id, created_at_wib, status, outcome_status, realized_r, payload_json
-            FROM signal_audit_log
-            WHERE status = 'APPROVED'
+            SELECT id, created_wib, symbol, bundle_json, status, outcome_status, realized_r
+            FROM setups_store
+            WHERE status LIKE 'APPROVED%' OR status LIKE 'AUTO_EXECUTED%'
             """
         )
         rows = cur.fetchall()
 
         updated_count = 0
-        for row_id, created_at, status, outcome_status, realized_r, payload_str in rows:
+        for row_id, created_wib, symbol, bundle_str, status, outcome_status, realized_r in rows:
             if outcome_status in ("TP3_WON", "SL_LOSS", "BEP_CLOSED"):
                 continue
 
+            created_dt = self._parse_wib_timestamp(created_wib)
+            if created_dt is None:
+                continue
+
             try:
-                payload = json.loads(payload_str)
-                created_dt = self.wib.localize(datetime.datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S"))
+                bundle = json.loads(bundle_str)
             except Exception:
                 continue
 
-            xau_setup = self._extract_setup(payload.get("xau", {}))
-            btc_setup = self._extract_setup(payload.get("btc", {}))
+            setup = self._extract_setup(bundle, status)
+            df_src = btc_df if "BTC" in str(symbol).upper() else xau_df
+            df_after = df_src[df_src.index >= created_dt] if not df_src.empty else pd.DataFrame()
 
-            xau_after = xau_df[xau_df.index >= created_dt] if not xau_df.empty else pd.DataFrame()
-            btc_after = btc_df[btc_df.index >= created_dt] if not btc_df.empty else pd.DataFrame()
-
-            xau_res, xau_r = self._evaluate_single_asset(xau_setup, xau_after)
-            btc_res, btc_r = self._evaluate_single_asset(btc_setup, btc_after)
-
-            candidates = [(xau_res, xau_r), (btc_res, btc_r)]
-            closed = [c for c in candidates if c[0] != "OPEN"]
-            if not closed:
-                continue
-
-            new_outcome = " / ".join([c[0] for c in closed]) if len(closed) > 1 else closed[0][0]
-            new_r = round(sum(c[1] for c in closed), 2)
-
-            if new_outcome != outcome_status or new_r != float(realized_r or 0.0):
+            new_outcome, new_r = self._evaluate_single_asset(setup, df_after)
+            if new_outcome != (outcome_status or "OPEN") or new_r != float(realized_r or 0.0):
                 cur.execute(
-                    "UPDATE signal_audit_log SET outcome_status = ?, realized_r = ? WHERE id = ?",
+                    "UPDATE setups_store SET outcome_status = ?, realized_r = ? WHERE id = ?",
                     (new_outcome, new_r, row_id),
                 )
                 updated_count += 1
@@ -161,28 +208,39 @@ class OutcomeVerifierEngine:
         stats["newly_updated"] = updated_count
         return stats
 
+    def verify_all_approved_setups(self) -> dict:
+        return self.verify_all_pending_and_approved()
+
     def get_performance_summary(self, existing_conn=None) -> dict:
-        self._ensure_columns()
+        self._ensure_schema()
         conn = existing_conn or sqlite3.connect(self.db_path)
         cur = conn.cursor()
 
-        cur.execute("SELECT COUNT(*) FROM signal_audit_log WHERE status = 'APPROVED'")
+        cur.execute(
+            "SELECT COUNT(*) FROM setups_store WHERE status LIKE 'APPROVED%' OR status LIKE 'AUTO_EXECUTED%'"
+        )
         total_approved = cur.fetchone()[0]
 
-        cur.execute("SELECT COUNT(*) FROM signal_audit_log WHERE status = 'APPROVED' AND realized_r > 0")
+        cur.execute(
+            "SELECT COUNT(*) FROM setups_store WHERE (status LIKE 'APPROVED%' OR status LIKE 'AUTO_EXECUTED%') AND realized_r > 0"
+        )
         wins = cur.fetchone()[0]
 
-        cur.execute("SELECT COUNT(*) FROM signal_audit_log WHERE status = 'APPROVED' AND realized_r < 0")
+        cur.execute(
+            "SELECT COUNT(*) FROM setups_store WHERE (status LIKE 'APPROVED%' OR status LIKE 'AUTO_EXECUTED%') AND realized_r < 0"
+        )
         losses = cur.fetchone()[0]
 
-        cur.execute("SELECT COALESCE(SUM(realized_r), 0.0) FROM signal_audit_log WHERE status = 'APPROVED'")
+        cur.execute(
+            "SELECT COALESCE(SUM(realized_r), 0.0) FROM setups_store WHERE status LIKE 'APPROVED%' OR status LIKE 'AUTO_EXECUTED%'"
+        )
         total_r = float(cur.fetchone()[0])
 
         today_prefix = datetime.datetime.now(self.wib).strftime("%Y-%m-%d")
         cur.execute(
             """
-            SELECT COALESCE(SUM(realized_r), 0.0) FROM signal_audit_log
-            WHERE status = 'APPROVED' AND created_at_wib LIKE ?
+            SELECT COALESCE(SUM(realized_r), 0.0) FROM setups_store
+            WHERE (status LIKE 'APPROVED%' OR status LIKE 'AUTO_EXECUTED%') AND created_wib LIKE ?
             """,
             (f"{today_prefix}%",),
         )
