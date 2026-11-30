@@ -1053,17 +1053,7 @@ def telegram_polling_loop():
                      send_telegram(grounded_reply)
 
                  threading.Thread(target=reply_chat, daemon=True).start()
-                        if LATEST_CONTEXT_CACHE["updated"] == "Belum ada scan":
-                            snap = feeds.collect_all_8_pillars()
-                            LATEST_CONTEXT_CACHE["summary"] = snap["telemetry_summary"]
-                        if hasattr(ai_router, "chat_live"):
-                            ans, eng = ai_router.chat_live(q, LATEST_CONTEXT_CACHE["summary"])
-                        else:
-                            chat_prompt = f"Konteks Pasar Terkini:\n{LATEST_CONTEXT_CACHE['summary']}\n\nPertanyaan User: {q}"
-                            ans, eng = ask_ai_router(chat_prompt, deep=False)
-                        send_telegram(f"{ans}\n\n[{eng}]")
-
-                    threading.Thread(target=reply_chat, daemon=True).start()
+                    
         except Exception as e:
             print("Polling error:", e)
             session = requests.Session()
