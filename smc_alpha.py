@@ -21,9 +21,16 @@ class InstitutionalSMCAlphaEngine:
         self.min_confluence_score = 65
         self.wib = pytz.timezone("Asia/Jakarta")
         self.asset_telemetry = {}
+        self._cycle_ohlc_cache: dict[tuple[str, str], list[dict]] = {}
 
     def _fetch_ohlc_series(self, symbol: str, interval_key: str) -> list[dict]:
+        cache_key = (symbol.upper(), interval_key)
+        if cache_key in self._cycle_ohlc_cache:
+            return self._cycle_ohlc_cache[cache_key]
+
         sym = symbol.upper()
+        bars_result: list[dict] = []
+
         if "BTC" in sym or "ETH" in sym:
             pair = "ETHUSDT" if "ETH" in sym else "BTCUSDT"
             okx_inst = "ETH-USDT" if "ETH" in sym else "BTC-USDT"
@@ -43,7 +50,7 @@ class InstitutionalSMCAlphaEngine:
                 url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval={tf_str}&limit={lim}"
                 r = requests.get(url, timeout=6)
                 if r.status_code == 200:
-                    return [
+                    bars_result = [
                         {
                             "open": float(k[1]),
                             "high": float(k[2]),
@@ -56,37 +63,40 @@ class InstitutionalSMCAlphaEngine:
             except Exception:
                 pass
 
-            okx_bar_map = {
-                "M1": "1m",
-                "M5": "5m",
-                "M15": "15m",
-                "M30": "30m",
-                "H1": "1H",
-                "H4": "4H",
-                "D1": "1Dutc",
-                "W1": "1Wutc",
-                "1MON": "1Mutc",
-            }
-            okx_bar = okx_bar_map.get(interval_key, "1H")
-            try:
-                okx_url = f"https://www.okx.com/api/v5/market/candles?instId={okx_inst}&bar={okx_bar}&limit={lim}"
-                r_okx = requests.get(okx_url, timeout=6)
-                if r_okx.status_code == 200:
-                    raw_candles = r_okx.json().get("data", [])
-                    if raw_candles:
-                        return [
-                            {
-                                "open": float(k[1]),
-                                "high": float(k[2]),
-                                "low": float(k[3]),
-                                "close": float(k[4]),
-                                "volume": float(k[5]),
-                            }
-                            for k in reversed(raw_candles)
-                        ]
-            except Exception:
-                pass
-            return []
+            if not bars_result:
+                okx_bar_map = {
+                    "M1": "1m",
+                    "M5": "5m",
+                    "M15": "15m",
+                    "M30": "30m",
+                    "H1": "1H",
+                    "H4": "4H",
+                    "D1": "1Dutc",
+                    "W1": "1Wutc",
+                    "1MON": "1Mutc",
+                }
+                okx_bar = okx_bar_map.get(interval_key, "1H")
+                try:
+                    okx_url = f"https://www.okx.com/api/v5/market/candles?instId={okx_inst}&bar={okx_bar}&limit={lim}"
+                    r_okx = requests.get(okx_url, timeout=6)
+                    if r_okx.status_code == 200:
+                        raw_candles = r_okx.json().get("data", [])
+                        if raw_candles:
+                            bars_result = [
+                                {
+                                    "open": float(k[1]),
+                                    "high": float(k[2]),
+                                    "low": float(k[3]),
+                                    "close": float(k[4]),
+                                    "volume": float(k[5]),
+                                }
+                                for k in reversed(raw_candles)
+                            ]
+                except Exception:
+                    pass
+
+            self._cycle_ohlc_cache[cache_key] = bars_result
+            return bars_result
 
         yf_map = {
             "M1": ("5d", "1m"),
@@ -120,10 +130,13 @@ class InstitutionalSMCAlphaEngine:
                         for _, row in df.tail(120).iterrows()
                     ]
                     if len(bars) >= 15:
-                        return bars
+                        bars_result = bars
+                        break
             except Exception:
                 continue
-        return []
+
+        self._cycle_ohlc_cache[cache_key] = bars_result
+        return bars_result
 
     def _detect_smt_divergence(self, symbol: str, primary_bars: list[dict]) -> dict:
         if len(primary_bars) < 16:
@@ -941,6 +954,7 @@ class InstitutionalSMCAlphaEngine:
         }
 
     def build_cascade_setups(self, symbol: str, feeds, macro_bias: str) -> dict:
+        self._cycle_ohlc_cache.clear()
         meta = feeds.get_live_price_with_meta(symbol)
         live_price = float(meta.get("price", 0.0))
         price_source = meta.get("source", "Live")
@@ -1047,15 +1061,21 @@ class InstitutionalSMCAlphaEngine:
 
     def refine_setups_with_flagship_ai(self, symbol: str, raw_bundle: dict, intel: dict, ai_router) -> tuple[dict, str]:
         setups = raw_bundle.get("setups", {})
-        intraday = setups.get("INTRADAY (M1-M5-M15-M30-H1-H4)")
-        if not intraday or not intraday.get("poi_verified") or ai_router is None:
+        target_setup = setups.get("INTRADAY (M1-M5-M15-M30-H1-H4)")
+        if not target_setup or not target_setup.get("poi_verified"):
+            for st in setups.values():
+                if isinstance(st, dict) and st.get("poi_verified"):
+                    target_setup = st
+                    break
+
+        if not target_setup or not target_setup.get("poi_verified") or ai_router is None:
             return raw_bundle, "Quant Deterministic Engine"
 
         q_tel = raw_bundle.get("quant_telemetry", {})
         prompt = (
             f"Audit Critical Thinking & Falsifikasi untuk {symbol} (Live: {raw_bundle.get('live_price')}). "
-            f"Arah: {intraday['direction']}, Entry: {intraday['entry']}, SL: {intraday['sl']}, "
-            f"TP1: {intraday['tp1']}, TP2: {intraday['tp2']}, TP3: {intraday['tp3']}. "
+            f"Arah: {target_setup['direction']}, Entry: {target_setup['entry']}, SL: {target_setup['sl']}, "
+            f"TP1: {target_setup['tp1']}, TP2: {target_setup['tp2']}, TP3: {target_setup['tp3']}. "
             f"SMT: {q_tel.get('smt', {}).get('smt_label', '')} | Killzone: {q_tel.get('kz', {}).get('killzone', '')} | "
             f"AsianSweep: {q_tel.get('kz', {}).get('asian_sweep', '')}. "
             f"DILARANG mengarang harga/indikator baru. Tulis 1 kalimat kritis berisi 1 syarat konfirmasi wajib dan 1 risiko jebakan utama tanpa simbol < atau >."
@@ -1071,7 +1091,7 @@ class InstitutionalSMCAlphaEngine:
 
         if ai_note:
             clean_note = str(ai_note).replace("<", "").replace(">", "").strip()
-            intraday["reason"] = f"{intraday['reason']} — Critical Note: {clean_note[:220]}"
+            target_setup["reason"] = f"{target_setup['reason']} — Critical Note: {clean_note[:220]}"
 
         return raw_bundle, getattr(ai_router, "active_setup_engine", "Quant Deterministic Engine")
 
@@ -1183,9 +1203,10 @@ class InstitutionalSMCAlphaEngine:
             errors.append(f"VWAP Oversold Extreme ({vwap_z} Sigma)")
 
         risk_dist = abs(entry - sl)
-        reward_dist = abs(tp2 - entry)
-        if risk_dist <= 0 or (reward_dist / risk_dist) < self.min_rr:
-            errors.append("RR di bawah 1:2.5")
+        reward_dist_tp2 = abs(tp2 - entry)
+        reward_dist_tp3 = abs(tp3 - entry)
+        if risk_dist <= 0 or (reward_dist_tp2 / risk_dist) < self.min_rr or (reward_dist_tp3 / risk_dist) < self.min_rr:
+            errors.append(f"RR di bawah 1:{self.min_rr}")
 
         if "BUY" in direction:
             if not (sl < entry < tp1 < tp2 < tp3):
