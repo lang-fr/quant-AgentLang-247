@@ -70,6 +70,64 @@ class InstitutionalMarketFeeds:
                 continue
         return {"price": 0.0, "source": "Offline", "realtime": False}
 
+    def get_orderbook_liquidity_heatmap(self, symbol: str = "BTCUSDT") -> dict:
+        """Menarik kedalaman L2 Orderbook untuk membaca Bid/Ask Liquidity Walls & Imbalance."""
+        if "BTC" not in symbol.upper():
+            return {"available": False, "detail": "XAUUSD menggunakan proxy volume futures"}
+
+        # 1. Binance Futures Depth
+        try:
+            r = requests.get("https://fapi.binance.com/fapi/v1/depth", params={"symbol": "BTCUSDT", "limit": 20}, timeout=5)
+            if r.status_code == 200:
+                d = r.json()
+                bids = [(float(p), float(q)) for p, q in d.get("bids", [])]
+                asks = [(float(p), float(q)) for p, q in d.get("asks", [])]
+                if bids and asks:
+                    bid_vol = sum(q for _, q in bids)
+                    ask_vol = sum(q for _, q in asks)
+                    obi = round((bid_vol - ask_vol) / max(bid_vol + ask_vol, 1e-9), 3)
+                    buy_wall = max(bids, key=lambda x: x[1])
+                    sell_wall = max(asks, key=lambda x: x[1])
+                    return {
+                        "available": True,
+                        "source": "Binance Futures L2",
+                        "obi": obi,
+                        "buy_wall_px": buy_wall[0],
+                        "buy_wall_qty": round(buy_wall[1], 2),
+                        "sell_wall_px": sell_wall[0],
+                        "sell_wall_qty": round(sell_wall[1], 2),
+                    }
+        except Exception:
+            pass
+
+        # 2. Fallback OKX Orderbook L2
+        try:
+            r = requests.get("https://www.okx.com/api/v5/market/books", params={"instId": "BTC-USDT-SWAP", "sz": "20"}, timeout=5)
+            if r.status_code == 200:
+                rows = r.json().get("data", [])
+                if rows:
+                    bids = [(float(x[0]), float(x[1])) for x in rows[0].get("bids", [])]
+                    asks = [(float(x[0]), float(x[1])) for x in rows[0].get("asks", [])]
+                    if bids and asks:
+                        bid_vol = sum(q for _, q in bids)
+                        ask_vol = sum(q for _, q in asks)
+                        obi = round((bid_vol - ask_vol) / max(bid_vol + ask_vol, 1e-9), 3)
+                        buy_wall = max(bids, key=lambda x: x[1])
+                        sell_wall = max(asks, key=lambda x: x[1])
+                        return {
+                            "available": True,
+                            "source": "OKX Perp L2",
+                            "obi": obi,
+                            "buy_wall_px": buy_wall[0],
+                            "buy_wall_qty": round(buy_wall[1], 2),
+                            "sell_wall_px": sell_wall[0],
+                            "sell_wall_qty": round(sell_wall[1], 2),
+                        }
+        except Exception:
+            pass
+
+        return {"available": False, "detail": "Orderbook L2 offline"}
+
     def _fetch_fred_latest(self, series_id: str) -> float:
         if not self.fred_key:
             return 0.0
@@ -88,14 +146,23 @@ class InstitutionalMarketFeeds:
             pass
         return 0.0
 
-    def _fetch_yf_last(self, ticker: str) -> float:
+    def _fetch_yf_quote(self, ticker: str) -> dict:
         try:
             df = yf.Ticker(ticker).history(period="5d", interval="1d")
             if df is not None and not df.empty:
-                return round(float(df["Close"].iloc[-1]), 2)
+                last_px = round(float(df["Close"].iloc[-1]), 2)
+                if len(df) >= 2 and float(df["Close"].iloc[-2]) > 0:
+                    prev_px = float(df["Close"].iloc[-2])
+                    chg = round(((last_px - prev_px) / prev_px) * 100.0, 2)
+                else:
+                    chg = 0.0
+                return {"price": last_px, "change_pct": chg}
         except Exception:
             pass
-        return 0.0
+        return {"price": 0.0, "change_pct": 0.0}
+
+    def _fetch_yf_last(self, ticker: str) -> float:
+        return self._fetch_yf_quote(ticker)["price"]
 
     def collect_all_8_pillars(self) -> dict:
         xau_meta = self.get_live_price_with_meta("XAUUSD")
@@ -103,15 +170,20 @@ class InstitutionalMarketFeeds:
 
         fedfunds = self._fetch_fred_latest("FEDFUNDS")
         dfii10 = self._fetch_fred_latest("DFII10")
+        dgs2 = self._fetch_fred_latest("DGS2")
         walcl = self._fetch_fred_latest("WALCL") / 1000.0
         tga = self._fetch_fred_latest("WTREGEN")
         rrp = self._fetch_fred_latest("RRPONTSYD")
         net_liq = round(walcl - tga - rrp, 2) if walcl > 0 else 0.0
 
-        dxy = self._fetch_yf_last("DX-Y.NYB")
-        us10y = self._fetch_yf_last("^TNX")
-        vix = self._fetch_yf_last("^VIX")
-        nasdaq = self._fetch_yf_last("^IXIC")
+        dxy_q = self._fetch_yf_quote("DX-Y.NYB")
+        us10y_q = self._fetch_yf_quote("^TNX")
+        us02y_q = self._fetch_yf_quote("^IRX")
+        if dgs2 > 0:
+            us02y_q["price"] = round(dgs2, 2)
+        vix_q = self._fetch_yf_quote("^VIX")
+        sp500_q = self._fetch_yf_quote("^GSPC")
+        nasdaq_q = self._fetch_yf_quote("^IXIC")
         xagusd = self._fetch_yf_last("SI=F")
 
         stable_7d_b = 0.0
@@ -173,10 +245,13 @@ class InstitutionalMarketFeeds:
             except Exception:
                 pass
 
+        ob_heatmap = self.get_orderbook_liquidity_heatmap("BTCUSDT")
+
         telemetry_summary = (
-            f"XAU:{xau_meta['price']} | BTC:{btc_meta['price']} | DXY:{dxy} | US10Y:{us10y} | "
-            f"VIX:{vix} | DFII10:{dfii10} | NetLiq:{net_liq}B | Stable7d:{stable_7d_b}B | "
-            f"TakerBS:{taker_ratio} | Funding:{funding_pct}%"
+            f"XAU:{xau_meta['price']} | BTC:{btc_meta['price']} | DXY:{dxy_q['price']} | "
+            f"US02Y:{us02y_q['price']} | US10Y:{us10y_q['price']} | VIX:{vix_q['price']} | "
+            f"SP500:{sp500_q['price']} | NDX:{nasdaq_q['price']} | DFII10:{dfii10} | "
+            f"NetLiq:{net_liq}B | Stable7d:{stable_7d_b}B | TakerBS:{taker_ratio} | Funding:{funding_pct}%"
         )
 
         return {
@@ -184,14 +259,22 @@ class InstitutionalMarketFeeds:
             "btc_meta": btc_meta,
             "macro": {"fedfunds": fedfunds, "dfii10": dfii10, "net_liquidity_b": net_liq},
             "matrix": {
-                "DXY": {"price": dxy},
-                "US10Y": {"price": us10y},
-                "VIX": {"price": vix},
-                "NASDAQ": {"price": nasdaq},
+                "DXY": dxy_q,
+                "US02Y": us02y_q,
+                "US10Y": us10y_q,
+                "VIX": vix_q,
+                "SP500": sp500_q,
+                "NASDAQ": nasdaq_q,
+                "NASDAQ100": nasdaq_q,
             },
             "crypto_dom": {"USDT_D": 5.2},
             "deriv_onchain": {"stablecoin_7d_flow_b": stable_7d_b, "funding_rate_pct": funding_pct},
-            "extended": {"xagusd": xagusd, "taker_buy_sell_ratio": taker_ratio, "coinbase_premium_pct": 0.0},
+            "extended": {
+                "xagusd": xagusd,
+                "taker_buy_sell_ratio": taker_ratio,
+                "coinbase_premium_pct": 0.0,
+                "btc_orderbook_heatmap": ob_heatmap,
+            },
             "telemetry_summary": telemetry_summary,
         }
 
@@ -261,24 +344,27 @@ class InstitutionalMarketFeeds:
         return headlines
 
     def fetch_live_speech_transcript(self, youtube_url_or_id: str, tail_count: int = 50) -> tuple[str, str]:
-        """
-        Menarik transkrip teks real-time dari siaran YouTube Live (The Fed FOMC / Pidato Trump).
-        Mengembalikan (video_id, teks_terbaru).
-        """
+        """Menarik transkrip teks real-time dari siaran YouTube Live (The Fed FOMC / Pidato Trump)."""
         match = re.search(r"(?:v=|youtu\.be/|live/)([A-Za-z0-9_-]{11})", youtube_url_or_id)
         vid_id = match.group(1) if match else youtube_url_or_id.strip()
         if len(vid_id) != 11:
             return "", ""
         try:
-            transcript_list = YouTubeTranscriptApi.get_transcript(vid_id, languages=["en", "id"])
-            tail_segments = transcript_list[-tail_count:]
-            joined = " ".join(seg.get("text", "") for seg in tail_segments)
+            if hasattr(YouTubeTranscriptApi, "get_transcript"):
+                transcript_list = YouTubeTranscriptApi.get_transcript(vid_id, languages=["en", "id"])
+                tail_segments = transcript_list[-tail_count:]
+                joined = " ".join(seg.get("text", "") for seg in tail_segments)
+            else:
+                ytt_api = YouTubeTranscriptApi()
+                fetched = ytt_api.fetch(vid_id, languages=["en", "id"])
+                tail_segments = list(fetched)[-tail_count:]
+                joined = " ".join(getattr(seg, "text", "") for seg in tail_segments)
             clean_text = re.sub(r"\s+", " ", joined).strip()
             return vid_id, clean_text
         except Exception:
             return vid_id, ""
 
-    def check_all_api_statuses(self, ai_router) -> list[dict]:
+    def check_all_api_statuses(self, ai_router, exec_engine=None) -> list[dict]:
         results = []
 
         def probe(name: str, fn):
@@ -301,22 +387,22 @@ class InstitutionalMarketFeeds:
                         "name": name,
                         "status": "❌ ERROR",
                         "latency": f"{ms}ms",
-                        "detail": str(e)[:60],
+                        "detail": str(e)[:70],
                     }
                 )
 
-        probe("Gemini 4 Argon (Flagship)", lambda: (
-            bool(ai_router._call_gemini("gemini-4-argon", "Balas OK")),
-            ai_router.last_route_log.get("gemini-4-argon", "Tidak aktif"),
-        ))
-        probe("Gemini 3.8 Flash", lambda: (
-            bool(ai_router._call_gemini("gemini-3.8-flash", "Balas OK")),
-            ai_router.last_route_log.get("gemini-3.8-flash", "Tidak aktif"),
-        ))
-        probe("Claude Opus 4.7 / Sonnet 4.6", lambda: (
-            bool(ai_router._call_claude("claude-sonnet-4-6", "Balas OK")),
-            ai_router.last_route_log.get("claude-sonnet-4-6", "ANTHROPIC_API_KEY belum diisi"),
-        ))
+        probe("Gemini AI (Flagship Cascade)", lambda: ai_router.probe_gemini())
+        probe("Anthropic Claude (Sonnet/Opus)", lambda: ai_router.probe_anthropic())
+        probe("Groq AI Backup (Llama 3.3 70B)", lambda: ai_router.probe_groq())
+
+        if exec_engine is not None and hasattr(exec_engine, "get_binance_usdt_balance"):
+            def _probe_binance_exec():
+                b = exec_engine.get_binance_usdt_balance()
+                if b.get("connected"):
+                    return True, f"{b['mode']} | Saldo: ${b['usdt_balance']:.2f} (Avail: ${b['available_balance']:.2f})"
+                return False, str(b.get("detail", "Belum terhubung"))
+            probe("Binance Futures Execution", _probe_binance_exec)
+
         probe("Twelve Data (XAU/USD Spot)", lambda: (
             (False, "TWELVEDATA_API_KEY kosong")
             if not self.twelvedata_key
@@ -334,7 +420,7 @@ class InstitutionalMarketFeeds:
             if not self.fred_key
             else (self._fetch_fred_latest("FEDFUNDS") > 0, "FEDFUNDS / DFII10 / NetLiq")
         ))
-        probe("Crypto Spot & Futures (Binance / OKX)", lambda: (
+        probe("Crypto Market Data (Binance / OKX)", lambda: (
             (requests.get("https://api.binance.com/api/v3/ping", timeout=4).status_code == 200)
             or (requests.get("https://www.okx.com/api/v5/public/time", timeout=4).status_code == 200),
             "Kline M1-1MON + Orderbook L2 + OI/Funding",
