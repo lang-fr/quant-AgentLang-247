@@ -173,36 +173,55 @@ def update_setup_status(setup_id: int, new_status: str):
 # =============================================================================
 # AI ROUTER ADAPTER & TELEGRAM SENDER
 # =============================================================================
-def ask_ai_router(prompt: str, system_instruction: str = "", deep: bool = False) -> Tuple[str, str]:
-    """Adapter kompatibel untuk semua versi ai_router.py tanpa AttributeError."""
+def ask_ai_router(
+    prompt: str,
+    system_instruction: str = "",
+    deep: bool = False,
+    verified_context: Any = None,
+) -> Tuple[str, str]:
+    """Adapter universal dengan Anti-Hallucination Audit untuk laporan terjadwal, berita, & chat."""
+    merged_sys = (
+        f"{STRICT_GROUNDING_SYSTEM_PROMPT}\n\n{system_instruction}".strip()
+        if system_instruction
+        else STRICT_GROUNDING_SYSTEM_PROMPT
+    )
+    res, eng = "", "Quant Deterministic Engine"
+
     if deep and hasattr(ai_router, "generate_institutional_analysis"):
         try:
-            res, eng = ai_router.generate_institutional_analysis(prompt, system_instruction)
-            if res:
-                return res, eng
+            r_out, e_out = ai_router.generate_institutional_analysis(prompt, merged_sys)
+            if r_out:
+                res, eng = r_out, e_out
         except Exception:
             pass
 
-    if hasattr(ai_router, "generate"):
+    if not res and hasattr(ai_router, "generate"):
         try:
-            res = ai_router.generate(
+            r_out = ai_router.generate(
                 prompt=prompt,
-                system_instruction=system_instruction,
+                system_instruction=merged_sys,
                 prefer_deep_reasoning=deep,
                 role="analysis" if deep else "setup",
             )
-            eng = getattr(ai_router, "analysis_engine", "Flagship AI")
-            return res, eng
+            if r_out:
+                res = r_out
+                eng = getattr(ai_router, "analysis_engine", "Flagship AI")
         except Exception:
             pass
 
-    return (
-        "1. Makro & Likuiditas: Pantau arah DXY dan yield US10Y sebagai penentu arus modal.\n"
-        "2. Konfluensi 8 Pilar: Validasi struktur MTF, level Pivot NH/NL, dan arus CFTC COT.\n"
-        "3. Skeptic Veto: Wajib tunggu konfirmasi rejection di POI dan patuhi batas risiko CVaR.",
-        "Quant Deterministic Engine",
-    )
+    if res:
+        audit_ref = verified_context if verified_context is not None else prompt
+        is_clean, reason = audit_llm_response_against_facts(str(res), audit_ref)
+        if is_clean:
+            return res, eng
+        print(f"[GUARD BLOCKED LLM OUTPUT]: {reason}")
 
+    return (
+        "1. Fakta Live & Makro: Pantau angka aktual DXY, yield US10Y, dan OHLC Pivot NH/NL pada data live di atas.\n"
+        "2. Konfluensi Utama: Eksekusi hanya valid jika struktur MTF, orderflow, dan sesi Killzone selaras.\n"
+        "3. Risiko & Syarat Batal: Tetap gunakan Hard SL sesuai Risk Engine dan tunggu konfirmasi rejection di POI.",
+        "Quant Deterministic Guard",
+    )
 
 def send_telegram(text: str, reply_markup: Optional[dict] = None) -> None:
     text = clean_plain_text(text)
@@ -1015,7 +1034,25 @@ def telegram_polling_loop():
 
                         threading.Thread(target=run_hub_cmd, daemon=True).start()
                 else:
-                    def reply_chat(q=text):
+                 def reply_chat(q=text):
+                     grounded_reply = handle_grounded_telegram_chat(
+                         user_message=q,
+                         feeds=feeds,
+                         ai_router=ai_router,
+                         ask_ai_fn=ask_ai_router,
+                         quant_intel=globals().get("quant_intel"),
+                         quant_dmm_engine=globals().get("quant_dmm_engine"),
+                         unified_hub=globals().get("unified_hub"),
+                         exec_engine=globals().get("exec_engine"),
+                         extra_core_fns={
+                             "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
+                             "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
+                             "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
+                         },
+                     )
+                     send_telegram(grounded_reply)
+
+                 threading.Thread(target=reply_chat, daemon=True).start()
                         if LATEST_CONTEXT_CACHE["updated"] == "Belum ada scan":
                             snap = feeds.collect_all_8_pillars()
                             LATEST_CONTEXT_CACHE["summary"] = snap["telemetry_summary"]
@@ -1056,6 +1093,26 @@ def drain_telegram_updates_briefly(duration_sec: int = 25):
                 offset = item["update_id"] + 1
                 if "callback_query" in item:
                     process_callback_query(item["callback_query"])
+                elif "message" in item:
+                 m_txt = item["message"].get("text", "").strip()
+                 m_cid = str(item["message"].get("chat", {}).get("id", ""))
+                 if m_txt and not m_txt.startswith("/") and (not TELEGRAM_CHAT_ID or m_cid == TELEGRAM_CHAT_ID):
+                     rep_txt = handle_grounded_telegram_chat(
+                         user_message=m_txt,
+                         feeds=feeds,
+                         ai_router=ai_router,
+                         ask_ai_fn=ask_ai_router,
+                         quant_intel=globals().get("quant_intel"),
+                         quant_dmm_engine=globals().get("quant_dmm_engine"),
+                         unified_hub=globals().get("unified_hub"),
+                         exec_engine=globals().get("exec_engine"),
+                         extra_core_fns={
+                             "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
+                             "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
+                             "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
+                         },
+                     )
+                     send_telegram(rep_txt)
         except Exception:
             pass
         time.sleep(1)
