@@ -2,16 +2,13 @@ import os
 import json
 import logging
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 import requests
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# ==============================================================================
-# KONFIGURASI LOGGING AUDIT RISIKO
-# ==============================================================================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -98,9 +95,6 @@ class InstitutionalRiskEngine:
         return "OFF_SESSION"
 
     def update_and_check_daily_drawdown(self, current_balance: float) -> Dict:
-        """
-        Memantau ekuitas harian dan mengaktifkan Kill Switch jika rugi >= MAX_DAILY_DRAWDOWN_PCT.
-        """
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         try:
             conn = sqlite3.connect(self.db_path)
@@ -158,9 +152,6 @@ class InstitutionalRiskEngine:
             return {"kill_switch_active": False, "error": str(e)}
 
     def get_quota_usage(self) -> Dict:
-        """
-        Menghitung jumlah entry yang sudah disetujui pada sesi aktif dan hari ini.
-        """
         now_utc = datetime.now(timezone.utc)
         today_str = now_utc.strftime("%Y-%m-%d")
         session_name = self.get_current_session(now_utc)
@@ -204,10 +195,6 @@ class InstitutionalRiskEngine:
             }
 
     def check_tier1_usd_news(self) -> Dict:
-        """
-        Mengecek jadwal berita High-Impact USD gratis dari feed ForexFactory mingguan.
-        Memblokir entry jika ada rilis berita dalam ±NEWS_BLOCK_WINDOW_MIN menit.
-        """
         url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
         try:
             resp = requests.get(url, timeout=8)
@@ -240,14 +227,9 @@ class InstitutionalRiskEngine:
         confluence_score: int = 75,
         market_regime: str = "TRENDING",
     ) -> float:
-        """
-        Menghitung persentase risiko per trade menggunakan Half-Kelly Criterion
-        yang dikalibrasi dengan Market Regime dan Skor Konfluensi Multi-Engine.
-        """
         if market_regime.upper() in ["CHOPPY", "CHOPPY_SIDEWAYS", "RANGING"]:
             return self.choppy_risk_pct
 
-        # Formula Half-Kelly: f* = 0.5 * (W - (1 - W) / R)
         safe_rr = max(1.0, rr_ratio)
         kelly_fraction = 0.5 * (win_rate - ((1.0 - win_rate) / safe_rr))
         kelly_pct = round(kelly_fraction * 100.0, 2)
@@ -255,7 +237,6 @@ class InstitutionalRiskEngine:
         if confluence_score >= 85 and kelly_pct >= self.max_confluence_risk_pct:
             return self.max_confluence_risk_pct
 
-        # Klem aman antara CHOPPY_RISK_PCT (0.5%) dan DEFAULT_RISK_PCT (1.0%)
         return max(self.choppy_risk_pct, min(self.default_risk_pct, kelly_pct if kelly_pct > 0 else self.default_risk_pct))
 
     def _log_decision(
@@ -316,7 +297,7 @@ class InstitutionalRiskEngine:
         stop_loss: float,
         take_profit_final: float,
         account_balance: float,
-        pip_value_per_lot: float = 1.0,
+        pip_value_per_lot: float = 10.0,
         pip_size: float = 0.1,
         spread_pips: float = 1.5,
         layers: int = 1,
@@ -326,24 +307,20 @@ class InstitutionalRiskEngine:
         historical_win_rate: float = 0.58,
         open_positions: Optional[List[Dict]] = None,
         correlation_matrix: Optional[Dict[str, float]] = None,
+        horizon_mode: str = "INTRADAY",
     ) -> Dict:
-        """
-        Gerbang validasi utama sebelum eksekusi order.
-        Mengembalikan dict lengkap berisi status 'approved', 'lot_per_layer', dan level TP/BEP.
-        """
         symbol_clean = symbol.upper().strip()
         dir_clean = direction.upper().strip()
         open_positions = open_positions or []
         correlation_matrix = correlation_matrix or {}
 
-        # 1. Validasi Arah & Hard Stop-Loss
         if dir_clean not in ["BUY", "SELL"]:
             msg = f"DITOLAK: Arah sinyal tidak valid ({direction})."
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
         if stop_loss <= 0 or entry_price <= 0 or take_profit_final <= 0:
-            msg = "DITOLAK: Entry, Hard Stop-Loss, dan Take-Profit wajib > 0."
+            msg = "DITOLAK: Entry, Hard Stop-Loss, dan Take-Profit wajib > 0 (atau WAIT_STRUCTURE)."
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
@@ -357,7 +334,6 @@ class InstitutionalRiskEngine:
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 2. Daily Drawdown Kill Switch (Batas Kerugian Harian)
         dd_state = self.update_and_check_daily_drawdown(account_balance)
         if dd_state.get("kill_switch_active"):
             msg = (
@@ -368,7 +344,6 @@ class InstitutionalRiskEngine:
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 3. Kalender Berita Tier-1 USD (±45 Menit)
         news_state = self.check_tier1_usd_news()
         if news_state.get("blocked"):
             msg = f"CIRCUIT BREAKER BERITA: Rilis High-Impact USD aktif {news_state.get('events')}."
@@ -376,14 +351,12 @@ class InstitutionalRiskEngine:
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 4. Z-Score Spike Guard (Anomali Volatilitas Candle)
-        if abs(z_score_h1) >= 2.5:
-            msg = f"SPIKE GUARD: Z-Score H1 ekstrem ({z_score_h1}), tunda entry."
+        if abs(z_score_h1) >= 2.5 and horizon_mode.upper() in ("SCALP", "INTRADAY"):
+            msg = f"SPIKE GUARD: Z-Score H1 ekstrem ({z_score_h1}), tunda entry jangka pendek."
             logger.warning(msg)
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 5. Kuota Sesi & Kuota Harian (Overtrading Protection)
         quota = self.get_quota_usage()
         if quota["session_remaining"] <= 0:
             msg = f"BATAS SESI ({quota['session_name']}): Kuota {self.max_entries_per_session} entry habis."
@@ -395,20 +368,17 @@ class InstitutionalRiskEngine:
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 6. Validasi Jumlah Layer (1 - 3 Layer)
         if not (1 <= layers <= self.max_layers_per_setup):
             msg = f"BATAS LAYER: Jumlah layer ({layers}) di luar rentang 1-{self.max_layers_per_setup}."
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 7. Filter Spread Broker
         max_allowed_spread = self.max_spread_btc if "BTC" in symbol_clean else self.max_spread_xau
         if spread_pips > max_allowed_spread:
             msg = f"FILTER SPREAD: Spread {symbol_clean} ({spread_pips} pips) > batas {max_allowed_spread} pips."
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 8. Filter Korelasi Portofolio (> 80%)
         for pos in open_positions:
             existing_sym = str(pos.get("symbol", "")).upper()
             corr_val = abs(float(correlation_matrix.get(existing_sym, 0.0)))
@@ -417,17 +387,22 @@ class InstitutionalRiskEngine:
                 self._log_decision(symbol_clean, dir_clean, False, msg)
                 return {"approved": False, "reason": msg}
 
-        # 9. Kalkulasi Risk/Reward Ratio & Jarak SL
         sl_distance = abs(entry_price - stop_loss)
         tp_distance = abs(take_profit_final - entry_price)
         rr_ratio = round(tp_distance / sl_distance, 2) if sl_distance > 0 else 0.0
 
-        if rr_ratio < self.min_rr_ratio:
-            msg = f"FILTER R:R: Risk/Reward ({rr_ratio}) di bawah minimum institusional ({self.min_rr_ratio})."
+        horizon_min_rr_map = {
+            "SCALP": self.min_rr_ratio,
+            "INTRADAY": max(self.min_rr_ratio, 3.0),
+            "SWING": 4.0,
+            "HOLD": 5.0,
+        }
+        req_min_rr = horizon_min_rr_map.get(horizon_mode.upper(), self.min_rr_ratio)
+        if rr_ratio < req_min_rr:
+            msg = f"FILTER R:R [{horizon_mode}]: Risk/Reward ({rr_ratio}) di bawah minimum ({req_min_rr})."
             self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "reason": msg}
 
-        # 10. Hitung Ukuran Posisi (Position Sizing) & 3 Level Take Profit + Auto-BEP
         risk_pct = self.calculate_dynamic_risk_pct(
             win_rate=historical_win_rate,
             rr_ratio=rr_ratio,
@@ -439,16 +414,19 @@ class InstitutionalRiskEngine:
         sl_pips = sl_distance / pip_size
 
         raw_lot = risk_per_layer_usd / max(0.0001, (sl_pips * pip_value_per_lot))
-        lot_per_layer = max(0.01, round(raw_lot, 2))
+        if "BTC" in symbol_clean:
+            lot_per_layer = max(0.001, round(raw_lot, 3))
+        else:
+            lot_per_layer = max(0.01, round(raw_lot, 2))
 
         sign = 1.0 if dir_clean == "BUY" else -1.0
         tp1 = round(entry_price + sign * (sl_distance * 1.5), 4)
         tp2 = round(entry_price + sign * (sl_distance * 2.5), 4)
         tp3 = round(take_profit_final, 4)
-        breakeven_sl = round(entry_price + sign * (pip_size * 1.0), 4)  # Entry + 1 pip buffer
+        breakeven_sl = round(entry_price + sign * (pip_size * 1.0), 4)
 
         msg = (
-            f"APPROVED [{quota['session_name']}]: Risk {risk_pct}% (${total_risk_usd:.2f}) | "
+            f"APPROVED [{horizon_mode} | {quota['session_name']}]: Risk {risk_pct}% (${total_risk_usd:.2f}) | "
             f"{layers} layer x {lot_per_layer} lot | R:R 1:{rr_ratio}"
         )
         logger.info(msg)
@@ -469,6 +447,7 @@ class InstitutionalRiskEngine:
 
         return {
             "approved": True,
+            "horizon_mode": horizon_mode,
             "reason": msg,
             "session": quota["session_name"],
             "risk_pct": risk_pct,
@@ -484,26 +463,3 @@ class InstitutionalRiskEngine:
                 "TP3_runner_20pct": tp3,
             },
         }
-
-
-# ==============================================================================
-# UJI MANDIRI OFFLINE (JALANKAN: python risk_engine.py)
-# ==============================================================================
-if __name__ == "__main__":
-    engine = InstitutionalRiskEngine(db_path="test_risk_state.db")
-    sample_verdict = engine.evaluate_trade_signal(
-        symbol="XAUUSD",
-        direction="BUY",
-        entry_price=3895.00,
-        stop_loss=3880.00,
-        take_profit_final=3940.00,
-        account_balance=1000.0,
-        pip_value_per_lot=1.0,
-        pip_size=0.1,
-        spread_pips=1.8,
-        layers=2,
-        confluence_score=86,
-        market_regime="TRENDING",
-        z_score_h1=0.65,
-    )
-    print(json.dumps(sample_verdict, indent=2))
