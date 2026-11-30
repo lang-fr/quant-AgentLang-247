@@ -126,7 +126,7 @@ class InstitutionalSMCAlphaEngine:
             except Exception:
                 continue
         return []
-       
+
     def _detect_smt_divergence(self, symbol: str, primary_bars: list[dict]) -> dict:
         """
         SMT Divergence (Smart Money Technique) antar-aset berkorelasi:
@@ -151,13 +151,11 @@ class InstitutionalSMCAlphaEngine:
         c_prev_high = max(b["high"] for b in corr_bars[-14:-4])
         c_curr_high = max(b["high"] for b in corr_bars[-4:])
 
-        # Bullish SMT: Aset utama sapu Low (LL), pasangan berkorelasi tahan Low (HL)
         if p_curr_low < p_prev_low and c_curr_low > c_prev_low:
             return {
                 "smt_signal": "BULLISH",
                 "smt_label": f"Bullish SMT ({symbol} LL vs {corr_symbol} HL)",
             }
-        # Bearish SMT: Aset utama sapu High (HH), pasangan berkorelasi gagal High (LH)
         if p_curr_high > p_prev_high and c_curr_high < c_prev_high:
             return {
                 "smt_signal": "BEARISH",
@@ -228,6 +226,7 @@ class InstitutionalSMCAlphaEngine:
                         funding_pct = round(float(fr_data["fundingRate"]) * 100.0, 4)
             except Exception:
                 pass
+
         price_up = recent_bars[-1]["close"] >= recent_bars[-5]["close"] if len(recent_bars) >= 5 else True
         if funding_pct >= 0.03:
             regime_bias = "BEARISH"
@@ -254,7 +253,7 @@ class InstitutionalSMCAlphaEngine:
 
     def _evaluate_killzone_and_asian_sweep(self, m15_bars: list[dict], live_price: float) -> dict:
         """
-        Mengevaluasi jendela waktu ICT Killzone (WIB) serta sapuan likuiditas Asian Range (Judas Swing).
+        Mengevaluasi jendela waktu ICT Killzone (WIB tersinkronisasi) serta sapuan likuiditas Asian Range.
         """
         now_wib = datetime.datetime.now(self.wib)
         hr = now_wib.hour
@@ -264,7 +263,10 @@ class InstitutionalSMCAlphaEngine:
         elif 14 <= hr < 18:
             kz_name = "LONDON_KILLZONE"
             is_prime = True
-        elif 19 <= hr <= 23:
+        elif hr == 18:
+            kz_name = "LONDON_NY_OVERLAP_KILLZONE"
+            is_prime = True
+        elif hr >= 19 or hr < 2:
             kz_name = "NY_KILLZONE_SILVER_BULLET"
             is_prime = True
         else:
@@ -355,7 +357,6 @@ class InstitutionalSMCAlphaEngine:
         cvd = sum(deltas)
         vwap = (pv_sum / vol_sum) if vol_sum > 0 else recent[-1]["close"]
 
-        # VWAP Standard Deviation (Sigma) untuk Exhaustion Filter
         var_p = sum((t - vwap) ** 2 for t in typicals) / max(len(typicals), 1)
         std_p = math.sqrt(var_p) if var_p > 0 else 1e-6
         vwap_z = round((recent[-1]["close"] - vwap) / std_p, 2)
@@ -454,7 +455,8 @@ class InstitutionalSMCAlphaEngine:
     def _analyze_tf_structure(self, bars: list[dict], fallback_bias: str) -> dict:
         if len(bars) < 15:
             return {
-                "bias": fallback_bias,
+                "is_fallback": True,
+                "bias": fallback_bias if fallback_bias in ("BULLISH", "BEARISH") else "NEUTRAL",
                 "swing_high": 0.0,
                 "swing_low": 0.0,
                 "atr": 0.0,
@@ -473,7 +475,7 @@ class InstitutionalSMCAlphaEngine:
                 "vwap_z": 0.0,
                 "vol_zscore": 0.0,
                 "absorption": False,
-                "sweep_tag": "HTF Macro Alignment",
+                "sweep_tag": "INSUFFICIENT_BARS_NEUTRAL_FALLBACK",
             }
 
         recent = bars[-24:]
@@ -514,9 +516,10 @@ class InstitutionalSMCAlphaEngine:
             bias = "BEARISH"
             sweep_tag = "Bearish BOS + Negative CVD"
         else:
-            bias = fallback_bias
+            bias = fallback_bias if fallback_bias in ("BULLISH", "BEARISH") else "NEUTRAL"
 
         return {
+            "is_fallback": False,
             "bias": bias,
             "swing_high": swing_high,
             "swing_low": swing_low,
@@ -530,10 +533,10 @@ class InstitutionalSMCAlphaEngine:
         is_xau = "XAU" in symbol.upper()
         if is_xau:
             if horizon_mode == "SCALP":
-                return (1.8, 3.0, 3.5)      # SL terkunci ketat 18-30 pips (1.8 - 3.0 USD)
+                return (1.8, 3.0, 3.5)
             if horizon_mode == "INTRADAY":
-                return (4.5, 9.5, 12.0)     # SL terkunci ketat 45-95 pips (4.5 - 9.5 USD)
-            return (12.0, 22.0, 28.0)       # Swing: SL terkunci ketat 120-220 pips (12.0 - 22.0 USD)
+                return (4.5, 9.5, 12.0)
+            return (12.0, 22.0, 28.0)
 
         if horizon_mode == "SCALP":
             return (live_price * 0.0015, live_price * 0.0030, live_price * 0.0035)
@@ -587,10 +590,11 @@ class InstitutionalSMCAlphaEngine:
             best_lvl, best_lbl = candidates[0]
             return round(best_lvl, 2), best_lbl
 
+        # Anti-Halusinasi: tandai secara jujur jika tidak ada OB/FVG/OTE riil di dekat harga
         pullback = round(min(max_pullback * 0.50, sl_dist * 0.75), 2)
         if is_buy:
-            return round(live_price - pullback, 2), f"M1-M5 Discount OTE 0.705 (POI {poi_tf})"
-        return round(live_price + pullback, 2), f"M1-M5 Premium OTE 0.705 (POI {poi_tf})"
+            return round(live_price - pullback, 2), f"UNVERIFIED_ATR_PULLBACK (Belum Ada POI Struktural Real {poi_tf})"
+        return round(live_price + pullback, 2), f"UNVERIFIED_ATR_PULLBACK (Belum Ada POI Struktural Real {poi_tf})"
 
     def _build_horizon_setup(
         self,
@@ -614,9 +618,18 @@ class InstitutionalSMCAlphaEngine:
         elif anchor_bear > anchor_bull:
             direction = "SELL LIMIT (SNIPER)"
             target_bias = "BEARISH"
-        else:
+        elif macro_bias in ("BULLISH", "BEARISH"):
             direction = "BUY LIMIT (SNIPER)" if macro_bias == "BULLISH" else "SELL LIMIT (SNIPER)"
             target_bias = macro_bias
+        else:
+            all_bull = sum(1 for tf in tf_group if tf_stats[tf]["bias"] == "BULLISH")
+            all_bear = sum(1 for tf in tf_group if tf_stats[tf]["bias"] == "BEARISH")
+            if all_bull >= all_bear:
+                direction = "BUY LIMIT (SNIPER)"
+                target_bias = "BULLISH"
+            else:
+                direction = "SELL LIMIT (SNIPER)"
+                target_bias = "BEARISH"
 
         aligned = sum(1 for tf in tf_group if tf_stats[tf]["bias"] == target_bias)
 
@@ -658,7 +671,7 @@ class InstitutionalSMCAlphaEngine:
             liq_note = f" | Draw Liquidity EQL: {liq_target}" if 0 < liq_target < tp1 else ""
 
         chain_tokens = [
-            f"{tf}{'↑' if tf_stats[tf]['bias'] == 'BULLISH' else '↓'}"
+            f"{tf}{'↑' if tf_stats[tf]['bias'] == 'BULLISH' else ('↓' if tf_stats[tf]['bias'] == 'BEARISH' else '→')}"
             for tf in tf_group
         ]
 
@@ -784,22 +797,30 @@ class InstitutionalSMCAlphaEngine:
             or setups.get("INTRADAY (M30-H1-H4)")
             or setups.get("INTRADAY (M15-M30-H1-H4)")
         )
-        if not intraday:
+        if not intraday or ai_router is None:
             return raw_bundle, "Quant Deterministic Engine"
 
         q_tel = raw_bundle.get("quant_telemetry", {})
         prompt = (
-            f"Validasi setup Quant + Orderflow + Heatmap + SMT Divergence + Killzone untuk {symbol} "
-            f"(Live: {raw_bundle.get('live_price')}). Arah: {intraday['direction']}, Entry: {intraday['entry']}, "
-            f"Tight SL: {intraday['sl']}, TP1: {intraday['tp1']}, TP2: {intraday['tp2']}, TP3: {intraday['tp3']}. "
+            f"Audit Critical Thinking & Falsifikasi untuk {symbol} (Live: {raw_bundle.get('live_price')}). "
+            f"Arah: {intraday['direction']}, Entry: {intraday['entry']}, SL: {intraday['sl']}, "
+            f"TP1: {intraday['tp1']}, TP2: {intraday['tp2']}, TP3: {intraday['tp3']}. "
             f"SMT: {q_tel.get('smt', {}).get('smt_label', '')} | Killzone: {q_tel.get('kz', {}).get('killzone', '')} | "
             f"AsianSweep: {q_tel.get('kz', {}).get('asian_sweep', '')}. "
-            f"Tulis 1 kalimat tajam alasan konfluensi Zero Floating tanpa simbol < atau >."
+            f"DILARANG mengarang harga/indikator baru. Tulis 1 kalimat kritis berisi 1 syarat konfirmasi wajib dan 1 risiko jebakan utama tanpa simbol < atau >."
         )
-        ai_note = ai_router.refine_setup(prompt)
+        ai_note = None
+        try:
+            if hasattr(ai_router, "refine_setup"):
+                ai_note = ai_router.refine_setup(prompt)
+            elif hasattr(ai_router, "generate"):
+                ai_note = ai_router.generate(prompt, prefer_deep_reasoning=False)
+        except Exception:
+            ai_note = None
+
         if ai_note:
-            clean_note = ai_note.replace("<", "").replace(">", "").strip()
-            intraday["reason"] = f"{intraday['reason']} — AI Note: {clean_note[:220]}"
+            clean_note = str(ai_note).replace("<", "").replace(">", "").strip()
+            intraday["reason"] = f"{intraday['reason']} — Critical Note: {clean_note[:220]}"
 
         return raw_bundle, getattr(ai_router, "active_setup_engine", "Quant Deterministic Engine")
 
@@ -815,14 +836,14 @@ class InstitutionalSMCAlphaEngine:
         ext = intel.get("extended", {})
 
         # 1. Multi-Timeframe Alignment (maks +18)
-        if mtf_ladder:
+        if mtf_ladder and macro_bias in ("BULLISH", "BEARISH"):
             aligned = sum(1 for v in mtf_ladder.values() if v == macro_bias)
             score += int((aligned / max(len(mtf_ladder), 1)) * 18)
 
         # 2. Makro & Yields (maks +10)
         net_liq = float(macro.get("net_liquidity_b", 0.0))
         dfii10 = float(macro.get("dfii10", 0.0))
-        if (macro_bias == "BULLISH" and net_liq > 0) or (macro_bias == "BEARISH" and net_liq <= 0):
+        if (macro_bias == "BULLISH" and net_liq > 0) or (macro_bias == "BEARISH" and net_liq < 0):
             score += 5
         if (macro_bias == "BULLISH" and 0 < dfii10 < 2.0) or (macro_bias == "BEARISH" and dfii10 >= 2.0):
             score += 5
@@ -838,7 +859,7 @@ class InstitutionalSMCAlphaEngine:
         # 4. SMT Divergence + Killzone + OI Matrix Bonus/Penalty (maks +16)
         q_tel = self.asset_telemetry.get(sym, {})
         smt_sig = q_tel.get("smt", {}).get("smt_signal", "NEUTRAL")
-        if smt_sig == macro_bias:
+        if smt_sig == macro_bias and macro_bias in ("BULLISH", "BEARISH"):
             score += 7
         elif smt_sig != "NEUTRAL" and smt_sig != macro_bias:
             score -= 6
@@ -866,7 +887,7 @@ class InstitutionalSMCAlphaEngine:
                 macro_bias == "BEARISH" and stable_7d < 0
             ):
                 score += 2
-            if deriv_bias == macro_bias:
+            if deriv_bias == macro_bias and macro_bias in ("BULLISH", "BEARISH"):
                 score += 4
         else:
             if float(ext.get("xagusd", 0.0)) > 0:
@@ -905,7 +926,6 @@ class InstitutionalSMCAlphaEngine:
         tp3 = float(intraday["tp3"])
         direction = intraday["direction"]
 
-        # VWAP +-2.3 Sigma Exhaustion Veto (mencegah kejar harga pucuk/dasar)
         q_tel = bundle.get("quant_telemetry", {})
         vwap_z = float(q_tel.get("vwap_z_m15", 0.0))
         if "BUY" in direction and vwap_z > 2.3:
