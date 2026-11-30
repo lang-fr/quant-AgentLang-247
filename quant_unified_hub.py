@@ -3,7 +3,7 @@ import time
 import json
 import logging
 import datetime
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional
 
 import pytz
 import requests
@@ -14,6 +14,7 @@ from smc_alpha import InstitutionalSMCAlphaEngine
 from quant_derivatives_mm import QuantStatDerivativesMMEngine
 from quant_intel import QuantIntelEngine
 from risk_engine import InstitutionalRiskEngine
+from critical_thinking_engine import CriticalThinkingEngine
 from quant_v28_core import (
     TRADING_SKILLS,
     init_audit_db,
@@ -71,14 +72,13 @@ class StandaloneLivePriceAdapter:
 
 class QuantUnifiedHub:
     """
-    Hub Terpadu 100% Additive (Zero-Deletion):
-    Menggabungkan dan menyinkronkan seluruh modul Anda tanpa mengurangi aturan lama:
+    Hub Terpadu 100% Additive (Zero-Deletion) + Anti-Halusinasi & Critical Thinking:
     1. InstitutionalSMCAlphaEngine (smc_alpha.py) -> M1-1MON SMC/ICT, SMT, CVD, VWAP, L2 Heatmap
     2. QuantStatDerivativesMMEngine (quant_derivatives_mm.py) -> Hurst, Cointegration, Deribit Max Pain, Stoikov & Avellaneda-Stoikov
     3. QuantIntelEngine (quant_intel.py) -> Daily OHLC NH/NL, GARCH(1,1), CVaR, Intermarket, CFTC COT, DeFiLlama
     4. QuantV28Core (quant_v28_core.py) -> ADX/RSI/Spike Guard, DVOL, CMC, Blockworks, Sidang Dewan Juri 4-Agen AI
     5. InstitutionalRiskEngine (risk_engine.py) -> News Circuit Breaker, Drawdown Kill Switch, Half-Kelly Lot & Auto-BEP
-    6. Tambahan Data Realtime: Fear & Greed Index, OKX Top Trader Long/Short Ratio, & Sinkronisasi Sesi WIB
+    6. CriticalThinkingEngine (critical_thinking_engine.py) -> Data Grounding, Debat Prosecutor vs Defense vs Skeptic Judge, & Numeric Fact-Checker
     """
 
     def __init__(self, cache_ttl_sec: int = 300):
@@ -87,6 +87,7 @@ class QuantUnifiedHub:
         self.quant_mm_engine = QuantStatDerivativesMMEngine()
         self.macro_intel_engine = QuantIntelEngine()
         self.risk_engine = InstitutionalRiskEngine()
+        self.critical_engine = CriticalThinkingEngine()
         self.cache_ttl_sec = cache_ttl_sec
         self._macro_cache: Dict[str, Any] = {}
         self._macro_cache_ts: float = 0.0
@@ -160,12 +161,6 @@ class QuantUnifiedHub:
     # =========================================================================
     @staticmethod
     def evaluate_additive_market_guards(symbol: str, intraday_setup: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Memberikan label peringatan tambahan untuk:
-        - Sinkronisasi jam WIB akurat (menutup celah jam 18:00-18:59 WIB)
-        - Status libur akhir pekan XAUUSD
-        - Deteksi setup counter-trend jika keselarasan MTF di bawah 4/6 TF
-        """
         now_wib = datetime.datetime.now(WIB)
         hr = now_wib.hour
         wd = now_wib.weekday()
@@ -210,7 +205,6 @@ class QuantUnifiedHub:
 
     @staticmethod
     def select_active_playbook(regime_info: Dict[str, Any], quant_stats: Dict[str, Any], wib_session: str) -> str:
-        """Memilih playbook optimal dari TRADING_SKILLS berdasarkan kondisi kuantitatif realtime."""
         adx_h1 = float(regime_info.get("adx_h1", 20.0))
         hurst = float(quant_stats.get("hurst_exponent", 0.5))
 
@@ -223,7 +217,7 @@ class QuantUnifiedHub:
         return "INTRADAY_EXECUTION"
 
     # =========================================================================
-    # 3. EKSEKUSI ANALISIS TERPADU 360° (SEMUA ENGINE + KONFIRMASI + RISK)
+    # 3. EKSEKUSI ANALISIS TERPADU 360° + CRITICAL THINKING ANTI-HALUSINASI
     # =========================================================================
     def run_unified_analysis(
         self,
@@ -245,15 +239,25 @@ class QuantUnifiedHub:
         asset_macro = quant_scan.get("xauusd" if sym_norm == "XAUUSD" else "btcusdt", {})
         intermarket = quant_scan.get("intermarket_correlation", {})
 
-        # Tentukan Macro Bias otomatis jika belum disediakan
+        # Anti-Halusinasi Bias: Jangan paksa BULLISH jika data netral/error!
         if sym_norm == "XAUUSD":
-            m_verdict = intermarket.get("xauusd_macro_verdict", "")
-            cot_bias = asset_macro.get("cftc_cot", {}).get("cot_institutional_bias", "")
-            macro_bias = "BEARISH" if ("BEARISH" in m_verdict and "BEARISH" in cot_bias) else "BULLISH"
+            m_verdict = str(intermarket.get("xauusd_macro_verdict", ""))
+            cot_bias = str(asset_macro.get("cftc_cot", {}).get("cot_institutional_bias", ""))
+            if "BEARISH" in m_verdict and "BEARISH" in cot_bias:
+                macro_bias = "BEARISH"
+            elif "BULLISH" in m_verdict and "BULLISH" in cot_bias:
+                macro_bias = "BULLISH"
+            else:
+                macro_bias = "NEUTRAL"
         else:
-            m_verdict = intermarket.get("btcusd_macro_verdict", "")
-            liq_verdict = asset_macro.get("defillama_liquidity", {}).get("liquidity_regime", "")
-            macro_bias = "BEARISH" if ("RISK_OFF" in m_verdict or "OUTFLOW" in liq_verdict) else "BULLISH"
+            m_verdict = str(intermarket.get("btcusd_macro_verdict", ""))
+            liq_verdict = str(asset_macro.get("defillama_liquidity", {}).get("liquidity_regime", ""))
+            if "RISK_OFF" in m_verdict or "OUTFLOW" in liq_verdict:
+                macro_bias = "BEARISH"
+            elif "RISK_ON" in m_verdict or "INFLOW" in liq_verdict:
+                macro_bias = "BULLISH"
+            else:
+                macro_bias = "NEUTRAL"
 
         # B. Jalankan SMC/ICT Cascade Engine (smc_alpha.py)
         smc_bundle = self.smc_engine.build_cascade_setups(sym_norm, feeds_obj, macro_bias)
@@ -293,10 +297,23 @@ class QuantUnifiedHub:
             ai_router=ai_router,
         )
 
-        # G. Evaluasi Guard Tambahan (Sinkronisasi WIB, Weekend Gold, MTF >= 4/6)
+        # G. Jalankan Mesin Anti-Halusinasi & Adversarial Critical Thinking (5-Tahap)
+        critical_audit = self.critical_engine.run_adversarial_critical_thinking(
+            symbol=sym_norm,
+            smc_bundle=smc_bundle,
+            three_pillars=three_pillars,
+            macro_quant_intel=asset_macro,
+            intermarket=intermarket,
+            regime_info=regime_info,
+            base_score=int(jury_audit.get("final_score", base_score)),
+            ai_router=ai_router,
+        )
+        calibrated_score = int(critical_audit.get("critical_score", jury_audit.get("final_score", base_score)))
+
+        # H. Evaluasi Guard Tambahan (Sinkronisasi WIB, Weekend Gold, MTF >= 4/6)
         additive_guard = self.evaluate_additive_market_guards(sym_norm, intraday)
 
-        # H. Validasi Chief Risk Officer & Sizing Lot (risk_engine.py)
+        # I. Validasi Chief Risk Officer & Sizing Lot (risk_engine.py)
         risk_verdict: Dict[str, Any] = {"approved": False, "reason": "Setup Intraday Kosong"}
         if intraday and intraday.get("entry") and intraday.get("sl") and intraday.get("tp3"):
             pip_size = 0.1 if sym_norm == "XAUUSD" else 1.0
@@ -315,12 +332,12 @@ class QuantUnifiedHub:
                 pip_size=pip_size,
                 spread_pips=spread_est,
                 layers=2,
-                confluence_score=int(jury_audit.get("final_score", base_score)),
+                confluence_score=calibrated_score,
                 market_regime=str(regime_info.get("regime", "TRENDING")),
                 z_score_h1=float(regime_info.get("z_score_h1", 0.0)),
             )
 
-        # I. Penentuan Playbook & Keputusan Final Gabungan
+        # J. Penentuan Playbook & Keputusan Final Gabungan (Wajib Lolos Critical Thinking)
         playbook_name = self.select_active_playbook(
             regime_info,
             three_pillars.get("quant_statistics", {}),
@@ -331,6 +348,7 @@ class QuantUnifiedHub:
         all_checks_passed = (
             smc_ok
             and bool(jury_audit.get("approved_high_prob", False))
+            and bool(critical_audit.get("passed", False))
             and bool(risk_verdict.get("approved", False))
             and bool(additive_guard.get("additive_pass", False))
         )
@@ -344,8 +362,8 @@ class QuantUnifiedHub:
                 entry_price=float(intraday.get("entry", 0.0)),
                 sl_price=float(intraday.get("sl", 0.0)),
                 tp_price=float(intraday.get("tp3", 0.0)),
-                score=int(jury_audit.get("final_score", base_score)),
-                notes=f"Auto-approved Unified Hub | {additive_guard['wib_session']}",
+                score=calibrated_score,
+                notes=f"Auto-approved Unified Hub + CriticalThinking | {additive_guard['wib_session']}",
             )
 
         return {
@@ -368,6 +386,8 @@ class QuantUnifiedHub:
             "realtime_sentiment": realtime_sent,
             "additive_guard": additive_guard,
             "jury_audit": jury_audit,
+            "critical_thinking": critical_audit,
+            "calibrated_score": calibrated_score,
             "risk_verdict": risk_verdict,
             "master_execution_approved": all_checks_passed,
         }
@@ -381,6 +401,7 @@ class QuantUnifiedHub:
         src = report["price_source"]
         guard = report["additive_guard"]
         jury = report["jury_audit"]
+        crit = report.get("critical_thinking", {})
         risk = report["risk_verdict"]
         pillars = report["three_pillars"]
         q_stat = pillars.get("quant_statistics", {})
@@ -397,13 +418,13 @@ class QuantUnifiedHub:
         status_badge = (
             "EXECUTE HIGH-PROBABILITY SETUP"
             if report["master_execution_approved"]
-            else "WAIT / FILTERED BY INSTITUTIONAL GUARD"
+            else "WAIT / FILTERED BY CRITICAL GUARD"
         )
 
         lines = [
             f"🏛️ QUANT UNIFIED HUB 360° — {sym}",
             f"• Waktu: {guard['wib_timestamp']} | Sesi: {guard['wib_session']}",
-            f"• Harga Live: {px} ({src}) | Playbook: {report['active_playbook']}",
+            f"• Harga Live: {px} ({src}) | Macro Bias: {report['macro_bias']} | Playbook: {report['active_playbook']}",
             f"• Status Master: {status_badge}",
             "",
             "1️⃣ SMC / ICT & STRUKTUR MTF:",
@@ -424,8 +445,15 @@ class QuantUnifiedHub:
             f"• Funding APR: {deriv.get('funding_apr_pct', '-')}% | Basis: {deriv.get('spot_perp_basis_bps', '-')} bps | {deriv.get('squeeze_regime', '-')}",
             f"• CFTC COT Bias: {cot.get('cot_institutional_bias', '-')} (Net: {cot.get('noncomm_net', '-')}) | Fear & Greed: {sent.get('fear_greed_value', '-')} ({sent.get('fear_greed_label', '-')})",
             "",
-            "4️⃣ SIDANG DEWAN JURI 4-AGEN & CHIEF RISK OFFICER:",
-            f"• Skor Konfluensi: Awal {jury.get('base_score', '-')} -> Final {jury.get('final_score', '-')}/100 ({jury.get('status_label', '-')})",
+            "4️⃣ CRITICAL THINKING, DEBAT ADVERSARIAL & ANTI-HALUSINASI:",
+            f"• Skor Kalibrasi: Awal {jury.get('base_score', '-')} -> Juri {jury.get('final_score', '-')} -> Critical {crit.get('critical_score', '-')}/100 (Syarat Min: {crit.get('required_min_score', 75)})",
+            f"• Kontradiksi Antar-Mesin: {', '.join(crit.get('contradictions', [])) or 'NIHIL'}",
+            f"• Celah Halusinasi / Jebakan: {', '.join(crit.get('hallucination_traps', [])) or 'NIHIL'} | Angka Karangan Diblokir: {len(crit.get('fabricated_numbers_caught', []))}",
+            f"• {crit.get('prosecutor_critique', '-')}",
+            f"• {crit.get('defense_rebuttal', '-')}",
+            f"• Putusan Skeptic Judge:\n{crit.get('judge_verdict', '-')}",
+            "",
+            "5️⃣ CHIEF RISK OFFICER & EKSEKUSI:",
             f"• Red Flags Jury: {', '.join(jury.get('red_flags', [])) or 'NIHIL'}",
             f"• Guard Tambahan: {', '.join(guard.get('extra_warnings', [])) or 'LOLOS SEMUA'}",
             f"• Keputusan Risk Engine: {risk.get('reason', '-')}",
