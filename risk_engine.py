@@ -1,9 +1,9 @@
-import os
-import json
 import logging
+import os
 import sqlite3
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
+import pytz
 import requests
 from dotenv import load_dotenv
 
@@ -18,6 +18,7 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("InstitutionalRiskEngine")
+WIB = pytz.timezone("Asia/Jakarta")
 
 
 class InstitutionalRiskEngine:
@@ -84,18 +85,19 @@ class InstitutionalRiskEngine:
 
     @staticmethod
     def get_current_session(now_utc: Optional[datetime] = None) -> str:
-        now = now_utc or datetime.now(timezone.utc)
-        hour = now.hour
-        if 0 <= hour < 7:
+        base_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        now_wib = base_dt.astimezone(WIB)
+        hour = now_wib.hour
+        if 7 <= hour < 13:
             return "ASIA"
-        elif 7 <= hour < 13:
+        elif 13 <= hour < 19:
             return "LONDON"
-        elif 13 <= hour < 21:
+        elif 19 <= hour or hour < 2:
             return "NEW_YORK"
-        return "OFF_SESSION"
+        return "DEAD_ZONE"
 
     def update_and_check_daily_drawdown(self, current_balance: float) -> Dict:
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today_str = datetime.now(WIB).strftime("%Y-%m-%d")
         try:
             conn = sqlite3.connect(self.db_path)
             c = conn.cursor()
@@ -153,7 +155,7 @@ class InstitutionalRiskEngine:
 
     def get_quota_usage(self) -> Dict:
         now_utc = datetime.now(timezone.utc)
-        today_str = now_utc.strftime("%Y-%m-%d")
+        today_str = now_utc.astimezone(WIB).strftime("%Y-%m-%d")
         session_name = self.get_current_session(now_utc)
         try:
             conn = sqlite3.connect(self.db_path)
@@ -227,7 +229,7 @@ class InstitutionalRiskEngine:
         confluence_score: int = 75,
         market_regime: str = "TRENDING",
     ) -> float:
-        if market_regime.upper() in ["CHOPPY", "CHOPPY_SIDEWAYS", "RANGING"]:
+        if market_regime.upper() in ["CHOPPY", "CHOPPY_SIDEWAYS", "RANGING", "EXTREME_VOLATILITY_REDUCE_SIZE"]:
             return self.choppy_risk_pct
 
         safe_rr = max(1.0, rr_ratio)
@@ -255,6 +257,7 @@ class InstitutionalRiskEngine:
         tp3: float = 0.0,
     ) -> None:
         now_utc = datetime.now(timezone.utc)
+        now_wib_date = now_utc.astimezone(WIB).strftime("%Y-%m-%d")
         try:
             conn = sqlite3.connect(self.db_path)
             c = conn.cursor()
@@ -268,7 +271,7 @@ class InstitutionalRiskEngine:
                 """,
                 (
                     now_utc.isoformat(),
-                    now_utc.strftime("%Y-%m-%d"),
+                    now_wib_date,
                     self.get_current_session(now_utc),
                     symbol,
                     direction,
@@ -317,22 +320,22 @@ class InstitutionalRiskEngine:
         if dir_clean not in ["BUY", "SELL"]:
             msg = f"DITOLAK: Arah sinyal tidak valid ({direction})."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         if stop_loss <= 0 or entry_price <= 0 or take_profit_final <= 0:
             msg = "DITOLAK: Entry, Hard Stop-Loss, dan Take-Profit wajib > 0 (atau WAIT_STRUCTURE)."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         if dir_clean == "BUY" and not (stop_loss < entry_price < take_profit_final):
             msg = "DITOLAK: Struktur harga BUY tidak valid (wajib SL < Entry < TP)."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         if dir_clean == "SELL" and not (take_profit_final < entry_price < stop_loss):
             msg = "DITOLAK: Struktur harga SELL tidak valid (wajib TP < Entry < SL)."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         dd_state = self.update_and_check_daily_drawdown(account_balance)
         if dd_state.get("kill_switch_active"):
@@ -342,42 +345,42 @@ class InstitutionalRiskEngine:
             )
             logger.critical(msg)
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         news_state = self.check_tier1_usd_news()
         if news_state.get("blocked"):
             msg = f"CIRCUIT BREAKER BERITA: Rilis High-Impact USD aktif {news_state.get('events')}."
             logger.warning(msg)
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         if abs(z_score_h1) >= 2.5 and horizon_mode.upper() in ("SCALP", "INTRADAY"):
             msg = f"SPIKE GUARD: Z-Score H1 ekstrem ({z_score_h1}), tunda entry jangka pendek."
             logger.warning(msg)
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         quota = self.get_quota_usage()
         if quota["session_remaining"] <= 0:
             msg = f"BATAS SESI ({quota['session_name']}): Kuota {self.max_entries_per_session} entry habis."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         if quota["daily_remaining"] <= 0:
             msg = f"BATAS HARIAN: Kuota {self.max_entries_per_day} entry hari ini habis."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         if not (1 <= layers <= self.max_layers_per_setup):
             msg = f"BATAS LAYER: Jumlah layer ({layers}) di luar rentang 1-{self.max_layers_per_setup}."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         max_allowed_spread = self.max_spread_btc if "BTC" in symbol_clean else self.max_spread_xau
         if spread_pips > max_allowed_spread:
             msg = f"FILTER SPREAD: Spread {symbol_clean} ({spread_pips} pips) > batas {max_allowed_spread} pips."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         for pos in open_positions:
             existing_sym = str(pos.get("symbol", "")).upper()
@@ -385,7 +388,7 @@ class InstitutionalRiskEngine:
             if existing_sym != symbol_clean and corr_val > 0.80:
                 msg = f"FILTER KORELASI: {symbol_clean} berkorelasi {corr_val:.2f} (>0.80) dengan posisi aktif {existing_sym}."
                 self._log_decision(symbol_clean, dir_clean, False, msg)
-                return {"approved": False, "reason": msg}
+                return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         sl_distance = abs(entry_price - stop_loss)
         tp_distance = abs(take_profit_final - entry_price)
@@ -401,7 +404,7 @@ class InstitutionalRiskEngine:
         if rr_ratio < req_min_rr:
             msg = f"FILTER R:R [{horizon_mode}]: Risk/Reward ({rr_ratio}) di bawah minimum ({req_min_rr})."
             self._log_decision(symbol_clean, dir_clean, False, msg)
-            return {"approved": False, "reason": msg}
+            return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
         risk_pct = self.calculate_dynamic_risk_pct(
             win_rate=historical_win_rate,
@@ -411,7 +414,7 @@ class InstitutionalRiskEngine:
         )
         total_risk_usd = account_balance * (risk_pct / 100.0)
         risk_per_layer_usd = total_risk_usd / layers
-        sl_pips = sl_distance / pip_size
+        sl_pips = sl_distance / max(pip_size, 1e-9)
 
         raw_lot = risk_per_layer_usd / max(0.0001, (sl_pips * pip_value_per_lot))
         if "BTC" in symbol_clean:
@@ -447,8 +450,10 @@ class InstitutionalRiskEngine:
 
         return {
             "approved": True,
+            "allowed": True,
             "horizon_mode": horizon_mode,
             "reason": msg,
+            "reasons": [],
             "session": quota["session_name"],
             "risk_pct": risk_pct,
             "total_risk_usd": round(total_risk_usd, 2),
