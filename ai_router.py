@@ -1,7 +1,7 @@
 import os
 import re
 import logging
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, Tuple
 import requests
 from dotenv import load_dotenv
 
@@ -25,10 +25,9 @@ def clean_plain_text(text: str) -> str:
 
 class FlagshipAIRouter:
     """
-    Router AI Deterministik & Multi-Tier untuk quant-AgentLang-247:
-    1. Google Gemini Official API (gemini-2.5-flash / gemini-2.5-pro, temperature=0.0)
-    2. Anthropic Claude (claude-sonnet-4-20250514 / claude-3-7-sonnet-latest)
-    3. Groq LPU Backup (llama-3.3-70b-versatile / llama-3.1-8b-instant)
+    Router AI quant-AgentLang-247:
+    Utama: Gemini 3.5 Flash-Lite dengan Penalaran HIGH (thinkingLevel=HIGH)
+    Cadangan: Anthropic Claude & Groq LPU
     """
 
     def __init__(
@@ -36,14 +35,15 @@ class FlagshipAIRouter:
         gemini_api_key: Optional[str] = None,
         anthropic_api_key: Optional[str] = None,
         groq_api_key: Optional[str] = None,
-        timeout: int = 45,
+        timeout: int = 60,
     ):
         self.gemini_api_key = (gemini_api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         self.anthropic_api_key = (anthropic_api_key or os.getenv("ANTHROPIC_API_KEY", "")).strip()
         self.groq_api_key = (groq_api_key or os.getenv("GROQ_API_KEY", "")).strip()
 
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-        self.gemini_deep_model = os.getenv("GEMINI_DEEP_MODEL", "gemini-2.5-pro").strip() or "gemini-2.5-pro"
+        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        self.gemini_deep_model = os.getenv("GEMINI_DEEP_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        self.thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "HIGH").strip().upper() or "HIGH"
         self.anthropic_model = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514").strip()
 
         self.timeout = timeout
@@ -53,7 +53,7 @@ class FlagshipAIRouter:
         self.last_route_log: Dict[str, str] = {}
 
     def _post_gemini(
-        self, model_name: str, prompt: str, system_instruction: str = ""
+        self, model_name: str, prompt: str, system_instruction: str = "", use_thinking: bool = True
     ) -> Tuple[Optional[str], int]:
         if not self.gemini_api_key or not model_name:
             return None, 0
@@ -62,18 +62,29 @@ class FlagshipAIRouter:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={self.gemini_api_key}"
         )
+
+        gen_config: Dict[str, Any] = {
+            "maxOutputTokens": 8192,
+        }
+        if use_thinking and model_name.startswith("gemini-3"):
+            gen_config["thinkingConfig"] = {
+                "thinkingLevel": self.thinking_level
+            }
+        else:
+            gen_config["temperature"] = 0.0
+
         payload: Dict[str, Any] = {
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 2048,
-            },
+            "generationConfig": gen_config,
         }
         if system_instruction:
             payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
         try:
             resp = requests.post(url, json=payload, timeout=self.timeout)
+            if resp.status_code == 400 and use_thinking and "thinkingConfig" in gen_config:
+                return self._post_gemini(model_name, prompt, system_instruction, use_thinking=False)
+
             if resp.status_code >= 400:
                 err_msg = f"HTTP {resp.status_code}: {resp.text[:140]}"
                 self.last_route_log[model_name] = err_msg
@@ -88,8 +99,9 @@ class FlagshipAIRouter:
                 if not texts:
                     texts = [p.get("text", "") for p in parts if p.get("text")]
                 if texts:
-                    self.last_status = f"OK:{model_name}"
-                    self.last_route_log[model_name] = "OK (Google AI Studio)"
+                    mode_tag = f"Thinking:{self.thinking_level}" if use_thinking and model_name.startswith("gemini-3") else "Standard"
+                    self.last_status = f"OK:{model_name} ({mode_tag})"
+                    self.last_route_log[model_name] = f"OK ({mode_tag})"
                     return clean_plain_text("\n".join(texts)), 200
         except Exception as e:
             self.last_route_log[model_name] = str(e)[:120]
@@ -103,18 +115,19 @@ class FlagshipAIRouter:
             return None, ""
 
         ordered = (
-            [self.gemini_deep_model, self.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash"]
+            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]
             if prefer_deep
-            else [self.gemini_model, self.gemini_deep_model, "gemini-2.5-flash", "gemini-2.0-flash"]
+            else [self.gemini_model, self.gemini_deep_model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]
         )
         seen = set()
         for model_name in ordered:
             if not model_name or model_name in seen:
                 continue
             seen.add(model_name)
-            res, code = self._post_gemini(model_name, prompt, system_instruction)
+            res, code = self._post_gemini(model_name, prompt, system_instruction, use_thinking=True)
             if res:
-                return res, model_name
+                label = f"{model_name} (Thinking {self.thinking_level})" if model_name.startswith("gemini-3") else model_name
+                return res, label
             if code in (401, 403):
                 break
         return None, ""
@@ -143,8 +156,7 @@ class FlagshipAIRouter:
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
             if resp.status_code >= 400:
-                err_msg = f"HTTP {resp.status_code}: {resp.text[:140]}"
-                self.last_route_log[model_name] = err_msg
+                self.last_route_log[model_name] = f"HTTP {resp.status_code}: {resp.text[:140]}"
                 return None, resp.status_code
 
             data = resp.json()
@@ -216,7 +228,7 @@ class FlagshipAIRouter:
     def probe_gemini(self) -> Tuple[bool, str]:
         if not self.gemini_api_key:
             return False, "GEMINI_API_KEY belum diisi"
-        res, label = self._call_gemini_cascade("Balas hanya kata: OK", prefer_deep=False)
+        res, label = self._call_gemini_cascade("Balas hanya kata: OK", prefer_deep=True)
         if res:
             return True, f"Aktif ({label})"
         detail = next(iter(self.last_route_log.values()), "Kuota habis / endpoint tidak merespons")
