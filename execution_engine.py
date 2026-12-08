@@ -249,6 +249,25 @@ class InstitutionalExecutionEngine:
                 "workingType": "MARK_PRICE",
             },
         )
+        if not sl_res.get("ok"):
+            self._binance_request(
+                "POST",
+                "/fapi/v1/order",
+                {
+                    "symbol": clean_sym,
+                    "side": opp_side,
+                    "type": "MARKET",
+                    "quantity": net_qty,
+                    "reduceOnly": "true",
+                },
+            )
+            return {
+                "mode": mode_label,
+                "horizon": horizon_label,
+                "plan": plan,
+                "message": f"DARURAT: Posisi {side} langsung ditutup karena Hard SL gagal terpasang ({sl_res.get('error', '')[:60]}).",
+            }
+            
         tp_res = self._binance_request(
             "POST",
             "/fapi/v1/order",
