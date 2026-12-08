@@ -949,6 +949,13 @@ def handle_status_api():
     for item in statuses:
         lines.append(f"{item['status']} {item['name']} ({item['latency']})\n   └ {item['detail']}")
     send_telegram("\n".join(lines))
+    try:
+        from external_intel_hub import ExternalIntelHub
+        for _k, (_ok, _msg, _ms) in ExternalIntelHub().check_all_external_status().items():
+            _ext_icon = "✅ AKTIF" if _ok else "⚠️ TERBATAS/KOSONG"
+            lines.append(f"{_ext_icon} {_k} ({_ms}ms)\n   └ {_msg}")
+    except Exception as _ext_err:
+        lines.append(f"⚠️ TERBATAS/KOSONG External Intel Hub (0ms)\n   └ {str(_ext_err)[:80]}")
 
 
 def handle_breaking_news():
