@@ -948,14 +948,26 @@ def handle_status_api():
     lines = [f"STATUS KONEKSI API & AI REAL-TIME ({datetime.datetime.now(WIB).strftime('%H:%M WIB')})\n"]
     for item in statuses:
         lines.append(f"{item['status']} {item['name']} ({item['latency']})\n   └ {item['detail']}")
-    send_telegram("\n".join(lines))
     try:
-        from external_intel_hub import ExternalIntelHub
-        for _k, (_ok, _msg, _ms) in ExternalIntelHub().check_all_external_status().items():
-            _ext_icon = "✅ AKTIF" if _ok else "⚠️ TERBATAS/KOSONG"
-            lines.append(f"{_ext_icon} {_k} ({_ms}ms)\n   └ {_msg}")
+        hub_cls = ExternalIntelHub
+        if hub_cls is not None:
+            _t0 = time.perf_counter()
+            ext_results = hub_cls().check_all_external_status()
+            _elapsed_ms = int((time.perf_counter() - _t0) * 1000)
+            for _k, _val in ext_results.items():
+                if isinstance(_val, (list, tuple)) and len(_val) == 3:
+                    _ok, _msg, _ms = _val[0], _val[1], _val[2]
+                elif isinstance(_val, (list, tuple)) and len(_val) == 2:
+                    _ok, _msg, _ms = _val[0], _val[1], _elapsed_ms
+                else:
+                    _ok, _msg, _ms = False, str(_val), _elapsed_ms
+                _ext_icon = "✅ AKTIF" if _ok else "⚠️ TERBATAS/KOSONG"
+                lines.append(f"{_ext_icon} {_k} ({_ms}ms)\n   └ {_msg}")
+        else:
+            lines.append("⚠️ TERBATAS/KOSONG External Intel Hub (0ms)\n   └ Modul external_intel_hub belum termuat")
     except Exception as _ext_err:
         lines.append(f"⚠️ TERBATAS/KOSONG External Intel Hub (0ms)\n   └ {str(_ext_err)[:80]}")
+    send_telegram("\n".join(lines))
 
 
 def handle_breaking_news():
