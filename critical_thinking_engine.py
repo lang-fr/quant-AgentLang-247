@@ -45,6 +45,9 @@ class CriticalThinkingEngine:
     # =========================================================================
     # 1. SINKRONISASI SESI WIB TUNGGAL (CANONICAL WIB CLOCK)
     # =========================================================================
+    # =========================================================================
+    # 1. SINKRONISASI SESI WIB TUNGGAL (CANONICAL WIB CLOCK)
+    # =========================================================================
     @staticmethod
     def get_canonical_wib_session(now_wib: Optional[datetime.datetime] = None) -> Dict[str, Any]:
         now = now_wib or datetime.datetime.now(WIB)
@@ -81,7 +84,6 @@ class CriticalThinkingEngine:
             "is_silver_bullet_hour": is_silver_bullet,
             "is_ict_macro_window": is_ict_macro,
         }
-
     # =========================================================================
     # 2. DATA GROUNDING & DETEKTOR HALUSINASI / KONTRADIKSI ANTAR-MESIN
     # =========================================================================
