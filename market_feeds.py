@@ -14,6 +14,7 @@ class InstitutionalMarketFeeds:
     def __init__(self):
         self.twelvedata_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
         self.fred_key = os.getenv("FRED_API_KEY", "").strip()
+        self.cmc_key = os.getenv("CMC_API_KEY", "").strip()
         self.blockworks_key = os.getenv("BLOCKWORKS_API_KEY", "").strip()
         self.metaapi_token = os.getenv("METAAPI_TOKEN", "").strip()
         self.metaapi_account_id = os.getenv("METAAPI_ACCOUNT_ID", "").strip()
@@ -59,7 +60,7 @@ class InstitutionalMarketFeeds:
             except Exception:
                 pass
 
-        for ticker in ("GC=F", "XAUUSD=X"):
+        for ticker in ("XAUUSD=X", "GC=F"):
             try:
                 df = yf.Ticker(ticker).history(period="2d", interval="1m")
                 if df is not None and not df.empty:
@@ -70,18 +71,23 @@ class InstitutionalMarketFeeds:
                 continue
         return {"price": 0.0, "source": "Offline", "realtime": False}
 
-    def get_orderbook_liquidity_heatmap(self, symbol: str = "BTCUSDT") -> dict:
-        """Menarik kedalaman L2 Orderbook untuk membaca Bid/Ask Liquidity Walls & Imbalance."""
+    def get_orderbook_liquidity_heatmap(self, symbol: str = "BTCUSDT", live_px_ref: float = 0.0) -> dict:
+        """Menarik kedalaman L2 Orderbook tervalidasi (buy_wall < live_px < sell_wall)."""
         if "BTC" not in symbol.upper():
             return {"available": False, "detail": "XAUUSD menggunakan proxy volume futures"}
 
-        # 1. Binance Futures Depth
+        if live_px_ref <= 0:
+            live_px_ref = self.get_live_price_with_meta("BTCUSDT").get("price", 0.0)
+
+        # 1. Binance Futures Depth Mainnet
         try:
-            r = requests.get("https://fapi.binance.com/fapi/v1/depth", params={"symbol": "BTCUSDT", "limit": 20}, timeout=5)
+            r = requests.get("https://fapi.binance.com/fapi/v1/depth", params={"symbol": "BTCUSDT", "limit": 50}, timeout=5)
             if r.status_code == 200:
                 d = r.json()
-                bids = [(float(p), float(q)) for p, q in d.get("bids", [])]
-                asks = [(float(p), float(q)) for p, q in d.get("asks", [])]
+                raw_bids = [(float(p), float(q)) for p, q in d.get("bids", [])]
+                raw_asks = [(float(p), float(q)) for p, q in d.get("asks", [])]
+                bids = [x for x in raw_bids if live_px_ref <= 0 or x[0] < live_px_ref]
+                asks = [x for x in raw_asks if live_px_ref <= 0 or x[0] > live_px_ref]
                 if bids and asks:
                     bid_vol = sum(q for _, q in bids)
                     ask_vol = sum(q for _, q in asks)
@@ -102,12 +108,14 @@ class InstitutionalMarketFeeds:
 
         # 2. Fallback OKX Orderbook L2
         try:
-            r = requests.get("https://www.okx.com/api/v5/market/books", params={"instId": "BTC-USDT-SWAP", "sz": "20"}, timeout=5)
+            r = requests.get("https://www.okx.com/api/v5/market/books", params={"instId": "BTC-USDT-SWAP", "sz": "50"}, timeout=5)
             if r.status_code == 200:
                 rows = r.json().get("data", [])
                 if rows:
-                    bids = [(float(x[0]), float(x[1])) for x in rows[0].get("bids", [])]
-                    asks = [(float(x[0]), float(x[1])) for x in rows[0].get("asks", [])]
+                    raw_bids = [(float(x[0]), float(x[1])) for x in rows[0].get("bids", [])]
+                    raw_asks = [(float(x[0]), float(x[1])) for x in rows[0].get("asks", [])]
+                    bids = [x for x in raw_bids if live_px_ref <= 0 or x[0] < live_px_ref]
+                    asks = [x for x in raw_asks if live_px_ref <= 0 or x[0] > live_px_ref]
                     if bids and asks:
                         bid_vol = sum(q for _, q in bids)
                         ask_vol = sum(q for _, q in asks)
@@ -146,6 +154,111 @@ class InstitutionalMarketFeeds:
             pass
         return 0.0
 
+    def fetch_fred_series_history(self, series_id: str, limit: int = 6) -> list[dict]:
+        """Menarik deret waktu historis FRED dalam urutan kronologis (lama -> terbaru)."""
+        if not self.fred_key:
+            return []
+        try:
+            url = "https://api.stlouisfed.org/fred/series/observations"
+            params = {
+                "series_id": series_id,
+                "api_key": self.fred_key,
+                "file_type": "json",
+                "sort_order": "desc",
+                "limit": limit,
+            }
+            r = requests.get(url, params=params, timeout=8)
+            if r.status_code == 200:
+                rows = []
+                for obs in r.json().get("observations", []):
+                    val = obs.get("value", ".")
+                    if val != ".":
+                        rows.append({"date": obs.get("date"), "value": float(val)})
+                return list(reversed(rows))
+        except Exception:
+            pass
+        return []
+
+    def get_fomc_nfp_history_to_realtime(self) -> dict:
+        """Menyusun kronologi historis FOMC, Inflasi PCE, NFP, Pengangguran, Yields & Net Liquidity."""
+        fedfunds = self.fetch_fred_series_history("FEDFUNDS", limit=6)
+        pcepi = self.fetch_fred_series_history("PCEPI", limit=15)
+        payems = self.fetch_fred_series_history("PAYEMS", limit=5)
+        unrate = self.fetch_fred_series_history("UNRATE", limit=5)
+        dfii10 = self.fetch_fred_series_history("DFII10", limit=4)
+        dgs2 = self.fetch_fred_series_history("DGS2", limit=4)
+        dgs10 = self.fetch_fred_series_history("DGS10", limit=4)
+        t10y2y = self.fetch_fred_series_history("T10Y2Y", limit=4)
+        walcl = self.fetch_fred_series_history("WALCL", limit=2)
+        wtregen = self.fetch_fred_series_history("WTREGEN", limit=2)
+        rrp = self.fetch_fred_series_history("RRPONTSYD", limit=2)
+
+        nfp_mom = []
+        for i in range(1, len(payems)):
+            nfp_mom.append({
+                "date": payems[i]["date"],
+                "nfp_change_k": round(payems[i]["value"] - payems[i - 1]["value"], 1),
+            })
+
+        pce_yoy = []
+        if len(pcepi) >= 15:
+            for idx in (-3, -2, -1):
+                yoy = ((pcepi[idx]["value"] - pcepi[idx - 12]["value"]) / pcepi[idx - 12]["value"]) * 100.0
+                pce_yoy.append({"date": pcepi[idx]["date"], "pce_yoy_pct": round(yoy, 2)})
+
+        net_liq_b = 0.0
+        if walcl and wtregen and rrp:
+            net_liq_b = round(
+                (walcl[-1]["value"] / 1000.0) - (wtregen[-1]["value"] / 1000.0) - rrp[-1]["value"],
+                2,
+            )
+
+        return {
+            "fedfunds_history": fedfunds,
+            "pce_inflation_yoy_history": pce_yoy,
+            "nfp_mom_history": nfp_mom,
+            "unemployment_history": unrate,
+            "us02y_history": dgs2,
+            "us10y_history": dgs10,
+            "real_yield_10y_dfii10": dfii10,
+            "yield_curve_t10y2y": t10y2y,
+            "fed_net_liquidity_b": net_liq_b,
+        }
+
+    def get_cmc_global_dominance(self) -> dict:
+        """Menarik BTC.D, ETH.D, USDT.D, dan TOTAL1/2/3 dari CoinMarketCap API."""
+        fallback = {"BTC_D": 0.0, "ETH_D": 0.0, "USDT_D": 5.2, "TOTAL_B": 0.0, "TOTAL2_B": 0.0, "TOTAL3_B": 0.0}
+        if not self.cmc_key:
+            return fallback
+        try:
+            r = requests.get(
+                "https://pro-api.coinmarketcap.com/v1/global-metrics/quotes/latest",
+                headers={"X-CMC_PRO_API_KEY": self.cmc_key},
+                timeout=6,
+            )
+            if r.status_code == 200:
+                data = r.json().get("data", {})
+                q_usd = data.get("quote", {}).get("USD", {})
+                total_mcap = float(q_usd.get("total_market_cap", 0.0))
+                stable_mcap = float(q_usd.get("stablecoin_market_cap", 0.0))
+                btc_d = round(float(data.get("btc_dominance", 0.0)), 2)
+                eth_d = round(float(data.get("eth_dominance", 0.0)), 2)
+                usdt_d = round((stable_mcap / total_mcap) * 100.0, 2) if total_mcap > 0 else 5.2
+                total_b = round(total_mcap / 1e9, 2)
+                total2_b = round(total_b * (1.0 - (btc_d / 100.0)), 2)
+                total3_b = round(total_b * (1.0 - ((btc_d + eth_d) / 100.0)), 2)
+                return {
+                    "BTC_D": btc_d,
+                    "ETH_D": eth_d,
+                    "USDT_D": usdt_d,
+                    "TOTAL_B": total_b,
+                    "TOTAL2_B": total2_b,
+                    "TOTAL3_B": total3_b,
+                }
+        except Exception:
+            pass
+        return fallback
+
     def _fetch_yf_quote(self, ticker: str) -> dict:
         try:
             df = yf.Ticker(ticker).history(period="5d", interval="1d")
@@ -171,8 +284,9 @@ class InstitutionalMarketFeeds:
         fedfunds = self._fetch_fred_latest("FEDFUNDS")
         dfii10 = self._fetch_fred_latest("DFII10")
         dgs2 = self._fetch_fred_latest("DGS2")
+        t10y2y = self._fetch_fred_latest("T10Y2Y")
         walcl = self._fetch_fred_latest("WALCL") / 1000.0
-        tga = self._fetch_fred_latest("WTREGEN")
+        tga = self._fetch_fred_latest("WTREGEN") / 1000.0  # FIX: Satuan Miliar USD (sebelumnya Juta USD)
         rrp = self._fetch_fred_latest("RRPONTSYD")
         net_liq = round(walcl - tga - rrp, 2) if walcl > 0 else 0.0
 
@@ -184,7 +298,10 @@ class InstitutionalMarketFeeds:
         vix_q = self._fetch_yf_quote("^VIX")
         sp500_q = self._fetch_yf_quote("^GSPC")
         nasdaq_q = self._fetch_yf_quote("^IXIC")
+        usoil_q = self._fetch_yf_quote("CL=F")
         xagusd = self._fetch_yf_last("SI=F")
+
+        cmc_dom = self.get_cmc_global_dominance()
 
         stable_7d_b = 0.0
         try:
@@ -245,19 +362,20 @@ class InstitutionalMarketFeeds:
             except Exception:
                 pass
 
-        ob_heatmap = self.get_orderbook_liquidity_heatmap("BTCUSDT")
+        ob_heatmap = self.get_orderbook_liquidity_heatmap("BTCUSDT", live_px_ref=float(btc_meta.get("price", 0.0)))
 
         telemetry_summary = (
             f"XAU:{xau_meta['price']} | BTC:{btc_meta['price']} | DXY:{dxy_q['price']} | "
-            f"US02Y:{us02y_q['price']} | US10Y:{us10y_q['price']} | VIX:{vix_q['price']} | "
-            f"SP500:{sp500_q['price']} | NDX:{nasdaq_q['price']} | DFII10:{dfii10} | "
-            f"NetLiq:{net_liq}B | Stable7d:{stable_7d_b}B | TakerBS:{taker_ratio} | Funding:{funding_pct}%"
+            f"US02Y:{us02y_q['price']} | US10Y:{us10y_q['price']} | T10Y2Y:{t10y2y} | VIX:{vix_q['price']} | "
+            f"SP500:{sp500_q['price']} | NDX:{nasdaq_q['price']} | USOIL:{usoil_q['price']} | DFII10:{dfii10} | "
+            f"NetLiq:{net_liq}B | BTC.D:{cmc_dom['BTC_D']}% | USDT.D:{cmc_dom['USDT_D']}% | "
+            f"Stable7d:{stable_7d_b}B | TakerBS:{taker_ratio} | Funding:{funding_pct}%"
         )
 
         return {
             "xau_meta": xau_meta,
             "btc_meta": btc_meta,
-            "macro": {"fedfunds": fedfunds, "dfii10": dfii10, "net_liquidity_b": net_liq},
+            "macro": {"fedfunds": fedfunds, "dfii10": dfii10, "t10y2y": t10y2y, "net_liquidity_b": net_liq},
             "matrix": {
                 "DXY": dxy_q,
                 "US02Y": us02y_q,
@@ -266,8 +384,9 @@ class InstitutionalMarketFeeds:
                 "SP500": sp500_q,
                 "NASDAQ": nasdaq_q,
                 "NASDAQ100": nasdaq_q,
+                "USOIL": usoil_q,
             },
-            "crypto_dom": {"USDT_D": 5.2},
+            "crypto_dom": cmc_dom,
             "deriv_onchain": {"stablecoin_7d_flow_b": stable_7d_b, "funding_rate_pct": funding_pct},
             "extended": {
                 "xagusd": xagusd,
@@ -418,16 +537,21 @@ class InstitutionalMarketFeeds:
         probe("FRED St. Louis Fed", lambda: (
             (False, "FRED_API_KEY kosong")
             if not self.fred_key
-            else (self._fetch_fred_latest("FEDFUNDS") > 0, "FEDFUNDS / DFII10 / NetLiq")
+            else (self._fetch_fred_latest("FEDFUNDS") > 0, "FEDFUNDS / PCE / NFP / DFII10 / NetLiq")
+        ))
+        probe("CoinMarketCap Global Metrics", lambda: (
+            (False, "CMC_API_KEY kosong (Fallback aktif)")
+            if not self.cmc_key
+            else (self.get_cmc_global_dominance().get("BTC_D", 0) > 0, "BTC.D / USDT.D / TOTAL1-3")
         ))
         probe("Crypto Market Data (Binance / OKX)", lambda: (
             (requests.get("https://api.binance.com/api/v3/ping", timeout=4).status_code == 200)
             or (requests.get("https://www.okx.com/api/v5/public/time", timeout=4).status_code == 200),
             "Kline M1-1MON + Orderbook L2 + OI/Funding",
         ))
-        probe("Yahoo Finance (GC=F/DXY)", lambda: (
-            self._fetch_yf_last("GC=F") > 0,
-            "Multi-TF & Intermarket Matrix",
+        probe("Yahoo Finance (DXY/Yields/Oil)", lambda: (
+            self._fetch_yf_last("DX-Y.NYB") > 0,
+            "DXY / US10Y / SP500 / NDX / USOIL / VIX",
         ))
         probe("DeFiLlama Stablecoin Flow", lambda: (
             requests.get("https://stablecoins.llama.fi/stablecoincharts/all", timeout=5).status_code == 200,
