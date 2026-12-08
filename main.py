@@ -42,6 +42,11 @@ except Exception:
 quant_dmm_engine = QuantStatDerivativesMMEngine()
 
 try:
+    from macro_calendar_liquidity_hub import MacroCalendarLiquidityHub
+except Exception:
+    MacroCalendarLiquidityHub = None
+    
+try:
     from quant_intel import QuantIntelEngine
 except Exception as _qi_err:
     QuantIntelEngine = None
@@ -1023,6 +1028,11 @@ def build_enriched_chat_query(user_text: str) -> str:
         blackout, active_ev = feeds.check_usd_news_blackout()
         headlines = [h["title"] for h in feeds.fetch_realtime_breaking_news(limit=4)]
         context_block = {
+            "macro_calendar_liquidity": (
+                MacroCalendarLiquidityHub().collect_full_macro_liquidity_bundle()
+                if MacroCalendarLiquidityHub
+                else {}
+            ),
             "fomc_nfp_history_to_realtime": fomc_hist,
             "usd_news_blackout": {"active": blackout, "events": active_ev},
             "latest_breaking_headlines": headlines,
