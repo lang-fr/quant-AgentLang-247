@@ -115,9 +115,9 @@ class FlagshipAIRouter:
             return None, ""
 
         ordered = (
-            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite"]
             if prefer_deep
-            else [self.gemini_model, self.gemini_deep_model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+            else [self.gemini_model, self.gemini_deep_model, "gemini-3.5-flash-lite"]
         )
         seen = set()
         for model_name in ordered:
