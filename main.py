@@ -1380,23 +1380,32 @@ def drain_telegram_updates_briefly(duration_sec: int = 25):
                     m_txt = item["message"].get("text", "").strip()
                     m_cid = str(item["message"].get("chat", {}).get("id", ""))
                     if m_txt and not m_txt.startswith("/") and (not TELEGRAM_CHAT_ID or m_cid == TELEGRAM_CHAT_ID):
-                        enriched_q = build_enriched_chat_query(m_txt)
-                        rep_txt = handle_grounded_telegram_chat(
-                            user_message=enriched_q,
-                            feeds=feeds,
-                            ai_router=ai_router,
-                            ask_ai_fn=lambda p, s="", d=False: ask_ai_router(p, s, d, verified_context=enriched_q),
-                            quant_intel=globals().get("quant_intel"),
-                            quant_dmm_engine=globals().get("quant_dmm_engine"),
-                            unified_hub=globals().get("unified_hub"),
-                            exec_engine=globals().get("exec_engine"),
-                            extra_core_fns={
-                                "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
-                                "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
-                                "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
-                            },
-                        )
-                        send_telegram(rep_txt)
+                        try:
+                            enriched_q = build_enriched_chat_query(m_txt)
+                            rep_txt = handle_grounded_telegram_chat(
+                                user_message=enriched_q,
+                                feeds=feeds,
+                                ai_router=ai_router,
+                                ask_ai_fn=lambda p, s="", d=False, **kw: ask_ai_router(
+                                    p,
+                                    kw.get("system_instruction", s),
+                                    kw.get("prefer_deep_reasoning", d),
+                                    verified_context=kw.get("verified_context", enriched_q),
+                                ),
+                                quant_intel=globals().get("quant_intel"),
+                                quant_dmm_engine=globals().get("quant_dmm_engine"),
+                                unified_hub=globals().get("unified_hub"),
+                                exec_engine=globals().get("exec_engine"),
+                                extra_core_fns={
+                                    "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
+                                    "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
+                                    "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
+                                },
+                            )
+                            if rep_txt and str(rep_txt).strip():
+                                send_telegram(rep_txt)
+                        except Exception as _de:
+                            print(f"[DRAIN CHAT ERR] {_de}")
         except Exception:
             pass
         time.sleep(1)
