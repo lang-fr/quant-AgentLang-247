@@ -35,7 +35,10 @@ from anti_hallucination_guard import (
     audit_llm_response_against_facts,
     handle_grounded_telegram_chat,
 )
-
+try:
+    from external_intel_hub import ExternalIntelHub
+except Exception:
+    ExternalIntelHub = None
 quant_dmm_engine = QuantStatDerivativesMMEngine()
 
 try:
