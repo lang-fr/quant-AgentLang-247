@@ -35,6 +35,7 @@ from anti_hallucination_guard import (
     audit_llm_response_against_facts,
     handle_grounded_telegram_chat,
 )
+
 quant_dmm_engine = QuantStatDerivativesMMEngine()
 
 try:
@@ -66,10 +67,12 @@ load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
-AUTO_SCAN_INTERVAL_SEC = int(os.getenv("AUTO_SCAN_INTERVAL_SEC", "14400"))
+AUTO_SCAN_INTERVAL_SEC = int(os.getenv("AUTO_SCAN_INTERVAL_SEC", "1800"))  # Scan latar belakang tiap 30 menit (Silent jika < 75)
 NEWS_POLL_INTERVAL_SEC = int(os.getenv("NEWS_POLL_INTERVAL_SEC", "60"))
 MIN_CONFLUENCE_SCORE = int(os.getenv("MIN_CONFLUENCE_SCORE", "75"))
-AUTO_EXECUTE_ENABLED = os.getenv("AUTO_EXECUTE_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+MAX_ENTRIES_PER_SESSION = int(os.getenv("MAX_ENTRIES_PER_SESSION", "3"))
+MAX_DAILY_DRAWDOWN_PCT = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "5.0"))
+AUTO_EXECUTE_ENABLED = os.getenv("AUTO_EXECUTE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 DB_PATH = "quant_agentlang_247.db"
 WIB = pytz.timezone("Asia/Jakarta")
 
@@ -85,10 +88,11 @@ SPEECH_WATCH_STATE = {"active": False, "url": "", "last_tail": ""}
 
 
 # =============================================================================
-# DATABASE & STATE HELPERS
+# DATABASE, KUOTA SESI (MAX 3X/SESI = 9X/HARI) & ANTI-SPAM COOLDOWN
 # =============================================================================
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL;")
     c = conn.cursor()
     c.execute(
         """
@@ -113,13 +117,124 @@ def init_db():
         )
         """
     )
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_trade_counter (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_date_wib TEXT NOT NULL,
+            session_bucket TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            horizon TEXT NOT NULL,
+            created_wib TEXT NOT NULL
+        )
+        """
+    )
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alert_cooldown_store (
+            alert_key TEXT PRIMARY KEY,
+            sent_ts REAL NOT NULL,
+            score INTEGER NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_session_bucket_wib() -> Tuple[str, str, bool]:
+    """Mengembalikan (Label Lengkap, Kode Sesi ASIA/LONDON/NEW_YORK/DEAD_ZONE, IsActive)."""
+    now_wib = datetime.datetime.now(WIB)
+    hour = now_wib.hour
+    if 7 <= hour < 13:
+        return "ASIA TOKYO KILLZONE (07:00 - 13:00 WIB)", "ASIA", True
+    elif 13 <= hour < 19:
+        return "LONDON OPEN KILLZONE (13:00 - 19:00 WIB)", "LONDON", True
+    elif 19 <= hour or hour < 2:
+        return "NEW YORK / LONDON OVERLAP KILLZONE (19:00 - 02:00 WIB)", "NEW_YORK", True
+    else:
+        return "DEAD ZONE / BANK ROLLOVER (02:00 - 07:00 WIB)", "DEAD_ZONE", False
+
+
+def get_active_killzone_wib() -> Tuple[str, bool]:
+    label, _, is_active = get_session_bucket_wib()
+    return label, is_active
+
+
+def check_sop_session_and_daily_quota() -> Tuple[bool, str]:
+    """Memastikan maksimal 3x entry per sesi (Asia/London/NY) = maksimal 9x entry per hari."""
+    init_db()
+    _, session_code, _ = get_session_bucket_wib()
+    today_str = datetime.datetime.now(WIB).strftime("%Y-%m-%d")
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    c = conn.cursor()
+    c.execute(
+        "SELECT COUNT(*) FROM session_trade_counter WHERE trade_date_wib = ? AND session_bucket = ?",
+        (today_str, session_code),
+    )
+    sess_count = int(c.fetchone()[0])
+    c.execute(
+        "SELECT COUNT(*) FROM session_trade_counter WHERE trade_date_wib = ?",
+        (today_str,),
+    )
+    daily_count = int(c.fetchone()[0])
+    conn.close()
+
+    max_daily = MAX_ENTRIES_PER_SESSION * 3
+    if sess_count >= MAX_ENTRIES_PER_SESSION:
+        return False, f"KUOTA SESI {session_code} PENUH ({sess_count}/{MAX_ENTRIES_PER_SESSION})"
+    if daily_count >= max_daily:
+        return False, f"KUOTA HARIAN PENUH ({daily_count}/{max_daily})"
+    return True, f"Sesi {session_code}: {sess_count}/{MAX_ENTRIES_PER_SESSION} | Harian: {daily_count}/{max_daily}"
+
+
+def record_sop_session_entry(symbol: str, horizon: str) -> None:
+    init_db()
+    _, session_code, _ = get_session_bucket_wib()
+    now_dt = datetime.datetime.now(WIB)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO session_trade_counter (trade_date_wib, session_bucket, symbol, horizon, created_wib) VALUES (?, ?, ?, ?, ?)",
+        (now_dt.strftime("%Y-%m-%d"), session_code, symbol, horizon, now_dt.strftime("%Y-%m-%d %H:%M:%S WIB")),
+    )
+    conn.commit()
+    conn.close()
+
+
+def is_alert_in_cooldown(symbol: str, horizon: str, direction: str, entry_px: float) -> bool:
+    """Mencegah bot mengirim sinyal identik berulang kali ke Telegram."""
+    init_db()
+    cooldown_map = {"SCALP": 5400, "INTRADAY": 14400, "SWING": 43200}
+    cd_sec = cooldown_map.get(horizon.upper(), 14400)
+    rounded_px = round(entry_px, 1) if symbol == "XAUUSD" else round(entry_px, 0)
+    key = f"{symbol}_{horizon.upper()}_{direction.upper()}_{rounded_px}"
+    now_ts = time.time()
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    c = conn.cursor()
+    c.execute("SELECT sent_ts FROM alert_cooldown_store WHERE alert_key = ?", (key,))
+    row = c.fetchone()
+    conn.close()
+    return bool(row and (now_ts - float(row[0])) < cd_sec)
+
+
+def mark_alert_sent_cooldown(symbol: str, horizon: str, direction: str, entry_px: float, score: int) -> None:
+    init_db()
+    rounded_px = round(entry_px, 1) if symbol == "XAUUSD" else round(entry_px, 0)
+    key = f"{symbol}_{horizon.upper()}_{direction.upper()}_{rounded_px}"
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    c = conn.cursor()
+    c.execute(
+        "INSERT OR REPLACE INTO alert_cooldown_store (alert_key, sent_ts, score) VALUES (?, ?, ?)",
+        (key, time.time(), score),
+    )
     conn.commit()
     conn.close()
 
 
 def is_news_seen_and_mark(news_hash: str, source: str, title: str) -> bool:
     init_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     c = conn.cursor()
     c.execute("SELECT 1 FROM seen_news WHERE news_hash = ?", (news_hash,))
     exists = c.fetchone() is not None
@@ -136,7 +251,7 @@ def is_news_seen_and_mark(news_hash: str, source: str, title: str) -> bool:
 
 def save_setup_bundle(symbol: str, live_price: float, score: int, bundle: dict) -> int:
     init_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     c = conn.cursor()
     now_wib = datetime.datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
     c.execute(
@@ -151,7 +266,7 @@ def save_setup_bundle(symbol: str, live_price: float, score: int, bundle: dict) 
 
 def get_setup_bundle(setup_id: int) -> Optional[dict]:
     init_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     c = conn.cursor()
     c.execute("SELECT symbol, bundle_json, status FROM setups_store WHERE id = ?", (setup_id,))
     row = c.fetchone()
@@ -163,7 +278,7 @@ def get_setup_bundle(setup_id: int) -> Optional[dict]:
 
 def update_setup_status(setup_id: int, new_status: str):
     init_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     c = conn.cursor()
     c.execute("UPDATE setups_store SET status = ? WHERE id = ?", (new_status, setup_id))
     conn.commit()
@@ -179,7 +294,7 @@ def ask_ai_router(
     deep: bool = False,
     verified_context: Any = None,
 ) -> Tuple[str, str]:
-    """Adapter universal dengan Anti-Hallucination Audit untuk laporan terjadwal, berita, & chat."""
+    """Adapter universal dengan Anti-Hallucination Audit & injeksi fakta makro/MTF."""
     merged_sys = (
         f"{STRICT_GROUNDING_SYSTEM_PROMPT}\n\n{system_instruction}".strip()
         if system_instruction
@@ -210,7 +325,7 @@ def ask_ai_router(
             pass
 
     if res:
-        audit_ref = verified_context if verified_context is not None else prompt
+        audit_ref = f"{verified_context}\n{prompt}" if verified_context is not None else prompt
         is_clean, reason = audit_llm_response_against_facts(str(res), audit_ref)
         if is_clean:
             return res, eng
@@ -222,6 +337,7 @@ def ask_ai_router(
         "3. Risiko & Syarat Batal: Tetap gunakan Hard SL sesuai Risk Engine dan tunggu konfirmasi rejection di POI.",
         "Quant Deterministic Guard",
     )
+
 
 def send_telegram(text: str, reply_markup: Optional[dict] = None) -> None:
     text = clean_plain_text(text)
@@ -242,21 +358,8 @@ def send_telegram(text: str, reply_markup: Optional[dict] = None) -> None:
 
 
 # =============================================================================
-# SESI KILLZONE & RISK ENGINE SANITY SANITIZER
+# RISK ENGINE SANITY SANITIZER & HORIZON VALIDATOR
 # =============================================================================
-def get_active_killzone_wib() -> Tuple[str, bool]:
-    now_wib = datetime.datetime.now(WIB)
-    hour = now_wib.hour
-    if 7 <= hour < 13:
-        return "ASIA TOKYO KILLZONE (07:00 - 13:00 WIB)", True
-    elif 13 <= hour < 19:
-        return "LONDON OPEN KILLZONE (13:00 - 19:00 WIB)", True
-    elif 19 <= hour or hour < 2:
-        return "NEW YORK / LONDON OVERLAP KILLZONE (19:00 - 02:00 WIB)", True
-    else:
-        return "DEAD ZONE / BANK ROLLOVER (02:00 - 07:00 WIB)", False
-
-
 def _parse_first_float(val: Any, fallback: float) -> float:
     if isinstance(val, (int, float)):
         return float(val)
@@ -279,9 +382,17 @@ def sanitize_and_enrich_setup_with_risk_engine(
     st: Dict[str, Any],
     garch_info: Dict[str, Any],
 ) -> Dict[str, Any]:
-    direction = str(st.get("direction", "BUY")).upper()
-    entry_ref = _parse_first_float(st.get("entry"), live_price)
-    sl_raw = _parse_first_float(st.get("sl"), live_price)
+    direction = str(st.get("direction", "WAIT")).upper()
+    entry_ref = _parse_first_float(st.get("entry"), 0.0)
+    sl_raw = _parse_first_float(st.get("sl"), 0.0)
+    tp2_raw = _parse_first_float(st.get("tp2"), 0.0)
+
+    # Anti-Bug Lot 100.0 jika Entry/SL belum valid (0.0)
+    if direction not in ("BUY", "SELL") or entry_ref <= 0 or sl_raw <= 0 or live_price <= 0:
+        st["valid_setup"] = False
+        st["rr_numeric"] = 0.0
+        st["risk_summary"] = "NO TRADE / WAIT (Menunggu Struktur & Liquidity Sweep Valid)"
+        return st
 
     if "SCALP" in horizon_title.upper():
         max_sl_pct = 0.0045 if symbol == "XAUUSD" else 0.0080
@@ -316,6 +427,11 @@ def sanitize_and_enrich_setup_with_risk_engine(
         st["tp2"] = str(new_tp2)
         st["tp3"] = str(new_tp3)
         st["rr"] = "1:2.5 (Max 1:4.0)"
+        tp2_raw = new_tp2
+
+    rr_numeric = round(abs(tp2_raw - entry_ref) / max(sl_dist, 1e-6), 2) if tp2_raw > 0 else 0.0
+    st["rr_numeric"] = rr_numeric
+    st["valid_setup"] = rr_numeric >= 2.2
 
     risk_usd = round(exec_engine.balance * (exec_engine.risk_pct / 100.0) * size_multiplier, 2)
     contract_size = 100.0 if symbol == "XAUUSD" else 1.0
@@ -364,10 +480,13 @@ def build_master_confirmation_message(
     blackout: bool,
     news_list: List[Any],
     breaking: List[Dict[str, Any]],
+    fomc_timeline: Optional[Dict[str, Any]] = None,
 ) -> str:
     now_wib = datetime.datetime.now(WIB).strftime("%Y-%m-%d %H:%M WIB")
     killzone_label, is_kz_active = get_active_killzone_wib()
+    _, quota_status_str = check_sop_session_and_daily_quota()
     matrix = intel.get("matrix", {})
+    crypto_dom = intel.get("crypto_dom", {})
 
     def _px(key: str) -> str:
         item = matrix.get(key, {})
@@ -392,6 +511,7 @@ def build_master_confirmation_message(
     us10y_val = levels.get("US10Y") or matrix.get("US10Y", {}).get("price", "N/A")
     sp500_val = levels.get("SP500") or matrix.get("SP500", {}).get("price", "N/A")
     ndx_val = levels.get("NASDAQ100") or matrix.get("NASDAQ100", {}).get("price", "N/A")
+    net_liq_val = intel.get("macro", {}).get("net_liquidity_b", "N/A")
 
     ob_hm = intel.get("extended", {}).get("btc_orderbook_heatmap", {})
     ob_line = (
@@ -401,17 +521,20 @@ def build_master_confirmation_message(
         else "L2 Orderbook: Standby"
     )
 
+    fomc_hist_str = json.dumps(fomc_timeline, default=str)[:900] if fomc_timeline else "N/A"
+
     analyst_prompt = (
         f"Anda adalah Institutional Quant Strategist (SMC, ICT, Orderflow, OHLC Pivot, GARCH/CVaR, Makro).\n"
         f"Data Pasar Terkini ({now_wib} | Sesi: {killzone_label}):\n"
         f"- Telemetry 8 Pilar: {intel.get('telemetry_summary', '')}\n"
+        f"- Kronologi FOMC/NFP/PCE Historis->Realtime: {fomc_hist_str}\n"
         f"- Intermarket Levels: DXY={levels.get('DXY', _px('DXY'))}, US02Y={us02y_val}, "
-        f"US10Y={us10y_val}, SP500={sp500_val}, NASDAQ100={ndx_val}\n"
+        f"US10Y={us10y_val}, SP500={sp500_val}, NASDAQ100={ndx_val}, FedNetLiq={net_liq_val}B\n"
+        f"- Rotasi Crypto CMC: BTC.D={crypto_dom.get('BTC_D', 'N/A')}%, USDT.D={crypto_dom.get('USDT_D', 'N/A')}%, TOTAL3={crypto_dom.get('TOTAL3_B', 'N/A')}B\n"
         f"- Filter Makro: XAU={inter_corr.get('xauusd_macro_verdict', 'N/A')} | BTC={inter_corr.get('btcusd_macro_verdict', 'N/A')}\n"
         f"- XAUUSD OHLC Pivot: NH(Sell)={xau_ohlc.get('new_high_NH', 'N/A')}, NL(Buy)={xau_ohlc.get('new_low_NL', 'N/A')}, "
         f"Status={xau_ohlc.get('spatial_status', 'N/A')} | GARCH Vol={xau_garch.get('next_day_volatility_pct', 'N/A')}% "
-        f"(CVaR95={xau_garch.get('cvar_95_daily_pct', 'N/A')}%) | CFTC COT={xau_cot.get('cot_institutional_bias', 'N/A')} "
-        f"(Net={xau_cot.get('noncomm_net', 'N/A')})\n"
+        f"(CVaR95={xau_garch.get('cvar_95_daily_pct', 'N/A')}%) | CFTC COT={xau_cot.get('cot_institutional_bias', 'N/A')}\n"
         f"- BTCUSDT OHLC Pivot: NH(Sell)={btc_ohlc.get('new_high_NH', 'N/A')}, NL(Buy)={btc_ohlc.get('new_low_NL', 'N/A')}, "
         f"Status={btc_ohlc.get('spatial_status', 'N/A')} | GARCH Vol={btc_garch.get('next_day_volatility_pct', 'N/A')}% "
         f"(CVaR95={btc_garch.get('cvar_95_daily_pct', 'N/A')}%) | DeFiLlama Stablecoin 7D={btc_defi.get('net_flow_7d_usd_b', 'N/A')}B\n"
@@ -419,11 +542,11 @@ def build_master_confirmation_message(
         f"- News Blackout USD: {blackout} {news_list}\n"
         f"- Breaking Headlines: {' | '.join(h['title'] for h in breaking[:3])}\n\n"
         f"Tulis analisa tajam dalam Bahasa Indonesia dalam tepat 3 poin bernomor:\n"
-        f"1. Makro, Yields & Likuiditas Global:\n"
-        f"2. Konfluensi 8 Pilar Intermarket, OHLC Pivot (NH/NL) & Orderflow:\n"
+        f"1. Makro FOMC/NFP, Yields & Likuiditas Global (Historis -> Realtime):\n"
+        f"2. Konfluensi 8 Pilar Intermarket, Rotasi Modal & Orderflow:\n"
         f"3. Skeptic Veto & Manajemen Tail Risk (GARCH/CVaR):"
     )
-    strategist_text, strategist_engine = ask_ai_router(analyst_prompt, deep=True)
+    strategist_text, strategist_engine = ask_ai_router(analyst_prompt, deep=True, verified_context=fomc_hist_str)
 
     news_headline_str = " | ".join(h["title"] for h in breaking[:2]) if breaking else "Tidak ada headline ekstrem baru"
     blackout_str = f"🚨 AKTIF ({news_list})" if blackout else "✅ AMAN (Tidak ada rilis High-Impact ±45m)"
@@ -432,12 +555,13 @@ def build_master_confirmation_message(
         f"🏛️ AGENT QUANT LANG — INSTITUTIONAL REPORT ({now_wib})",
         f"Trigger: {trigger} | AI Strategist: {strategist_engine}",
         f"Sesi Killzone: {'🟢' if is_kz_active else '🟡'} {killzone_label}",
+        f"Kuota SOP (Max 3x/Sesi): {quota_status_str}",
         f"Dompet Eksekusi: {exec_engine.get_balance_summary()}",
         f"Rem Darurat News USD: {blackout_str}",
         "",
         "📌 RINGKASAN KONFIRMASI & 8 PILAR INTERMARKET",
-        f"• Pilar 1-2 (Makro & Yields): DXY {_px('DXY')} | US02Y {us02y_val}% | US10Y {us10y_val}%",
-        f"• Pilar 3-4 (Indeks & Risk): S&P500 {sp500_val} | NASDAQ100 {ndx_val} | Filter: {inter_corr.get('xauusd_macro_verdict', 'NETRAL')} / {inter_corr.get('btcusd_macro_verdict', 'NETRAL')}",
+        f"• Pilar 1-2 (Makro & Yields): DXY {_px('DXY')} | US02Y {us02y_val}% | US10Y {us10y_val}% | FedNetLiq {net_liq_val}B",
+        f"• Pilar 3-4 (Indeks & Rotasi): S&P500 {sp500_val} | NASDAQ100 {ndx_val} | BTC.D {crypto_dom.get('BTC_D', 'N/A')}% | USDT.D {crypto_dom.get('USDT_D', 'N/A')}%",
         f"• Pilar 5 (OHLC Pivot XAU): NH (Sell): {xau_ohlc.get('new_high_NH', 'N/A')} | Mid: {xau_ohlc.get('equilibrium_mid', 'N/A')} | NL (Buy): {xau_ohlc.get('new_low_NL', 'N/A')} [{xau_ohlc.get('spatial_status', 'N/A')}]",
         f"• Pilar 6 (OHLC Pivot BTC): NH (Sell): {btc_ohlc.get('new_high_NH', 'N/A')} | Mid: {btc_ohlc.get('equilibrium_mid', 'N/A')} | NL (Buy): {btc_ohlc.get('new_low_NL', 'N/A')} [{btc_ohlc.get('spatial_status', 'N/A')}]",
         f"• Pilar 7 (GARCH & CVaR): XAU Vol {xau_garch.get('next_day_volatility_pct', 'N/A')}% (CVaR95: {xau_garch.get('cvar_95_daily_pct', 'N/A')}%) | BTC Vol {btc_garch.get('next_day_volatility_pct', 'N/A')}% (CVaR95: {btc_garch.get('cvar_95_daily_pct', 'N/A')}%)",
@@ -459,7 +583,8 @@ def format_asset_report(
     errors: list[str],
     asset_quant: Dict[str, Any],
     dmm_cached: Optional[Dict[str, Any]] = None,
-) -> str:
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Memformat laporan aset dan mengembalikan daftar horizon yang lolos syarat (>= 75 & RR valid)."""
     setups = bundle.get("setups", {})
     risk_usd = round(exec_engine.balance * (exec_engine.risk_pct / 100.0), 1)
     ohlc = asset_quant.get("ohlc_strategy", {})
@@ -479,6 +604,8 @@ def format_asset_report(
         "",
     ]
 
+    qualified_horizons: List[Dict[str, Any]] = []
+
     for horizon_title, raw_st in setups.items():
         st = sanitize_and_enrich_setup_with_risk_engine(
             symbol=symbol,
@@ -487,6 +614,10 @@ def format_asset_report(
             st=dict(raw_st),
             garch_info=garch,
         )
+        h_code = "SCALP" if "SCALP" in horizon_title.upper() else ("INTRADAY" if "INTRADAY" in horizon_title.upper() else "SWING")
+        if gate_ok and st.get("valid_setup", False):
+            qualified_horizons.append({"horizon_code": h_code, "horizon_title": horizon_title, "setup": st})
+
         lines.extend(
             [
                 f"📌 {horizon_title} — [{st['direction']}] (RR: {st['rr']})",
@@ -514,13 +645,15 @@ def format_asset_report(
         ]
     )
     lines.append(f"AI Setup Engine: {engine_name}")
-    return "\n".join(lines)
+    return "\n".join(lines), qualified_horizons
 
 
 # =============================================================================
-# PIPELINE UTAMA LAPORAN 24/7
+# PIPELINE UTAMA LAPORAN 24/7 DENGAN SILENT GATE (< 75) & KUOTA SESI
 # =============================================================================
 def build_and_send_institutional_report(trigger: str = "Scheduled"):
+    is_auto_scan = any(k in trigger.lower() for k in ("auto", "scheduled"))
+
     if outcome_verifier is not None:
         try:
             outcome_verifier.verify_all_pending_and_approved()
@@ -531,6 +664,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
     blackout, news_list = feeds.check_usd_news_blackout()
     breaking = feeds.fetch_realtime_breaking_news(limit=5)
     q_scan = quant_intel.run_full_quant_scan() if quant_intel is not None else {}
+    fomc_timeline = feeds.get_fomc_nfp_history_to_realtime()
 
     master_msg = build_master_confirmation_message(
         trigger=trigger,
@@ -539,12 +673,18 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
         blackout=blackout,
         news_list=news_list,
         breaking=breaking,
+        fomc_timeline=fomc_timeline,
     )
-    send_telegram(master_msg)
+
+    # Pada mode manual (/report atau /cek), langsung kirim Master Confirmation
+    if not is_auto_scan:
+        send_telegram(master_msg)
 
     dxy = intel["matrix"]["DXY"]["price"]
     macro_bias = "BULLISH" if (dxy == 0 or dxy < 104.0) else "BEARISH"
     summary_parts = [master_msg[:1800]]
+    master_sent_in_auto = False
+    quota_ok_global, quota_msg_global = check_sop_session_and_daily_quota()
 
     for sym in ("XAUUSD", "BTCUSDT"):
         dmm_cached = quant_dmm_engine.run_all_three_pillars(sym)
@@ -615,38 +755,72 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
             except Exception as _hub_err:
                 print(f"[WARN] UnifiedHub enrichment {sym}: {_hub_err}")
 
-        # Simpan ke SQLite setelah skor terkalibrasi penuh oleh Dewan Juri & Unified Hub
         setup_id = save_setup_bundle(sym, refined_bundle["live_price"], final_score, refined_bundle)
-        msg = format_asset_report(sym, refined_bundle, final_score, engine_name, passed, errors, asset_q, dmm_cached=dmm_cached)
+        msg, qualified_horizons = format_asset_report(
+            sym, refined_bundle, final_score, engine_name, passed, errors, asset_q, dmm_cached=dmm_cached
+        )
         if hub_extra_lines:
             msg = msg + "\n" + "\n".join(hub_extra_lines)
 
+        summary_parts.append(f"{sym} Score {final_score}/100: {json.dumps(refined_bundle.get('setups', {}))[:450]}")
+
+        # Filter horizon yang belum pernah dikirim dalam jendela cooldown (Anti-Spam)
+        fresh_qualified = []
+        for qh in qualified_horizons:
+            st_item = qh["setup"]
+            e_px = _parse_first_float(st_item.get("entry"), 0.0)
+            if not is_alert_in_cooldown(sym, qh["horizon_code"], st_item.get("direction", "BUY"), e_px):
+                fresh_qualified.append(qh)
+
+        # SILENT GATE (< 75/100): Pada Auto-Scan 24/7, jika tidak ada setup >= 75 yang lolos, JANGAN kirim ke Telegram!
+        if is_auto_scan:
+            if not fresh_qualified or blackout or not quota_ok_global:
+                print(f"[SILENT GATE] {sym} Score={final_score}/100 | Qualified={len(fresh_qualified)} | Blackout={blackout} | Quota={quota_msg_global}")
+                continue
+            if not master_sent_in_auto:
+                send_telegram(master_msg)
+                master_sent_in_auto = True
+
+        # Tandai alert yang lolos ke cooldown agar tidak spam menit berikutnya
+        for qh in fresh_qualified:
+            st_item = qh["setup"]
+            e_px = _parse_first_float(st_item.get("entry"), 0.0)
+            mark_alert_sent_cooldown(sym, qh["horizon_code"], st_item.get("direction", "BUY"), e_px, final_score)
+
         auto_executed_now = False
         auto_exec_summary = ""
-        if AUTO_EXECUTE_ENABLED and passed and final_score >= MIN_CONFLUENCE_SCORE and not blackout and intraday_setup:
-            try:
-                q_res = check_and_consume_session_quota(sym, "INTRADAY")
-                quota_ok, quota_msg = (q_res[0], str(q_res[1])) if isinstance(q_res, tuple) else (bool(q_res), "Kuota Sesi OK")
-            except Exception:
-                quota_ok, quota_msg = True, "Kuota Sesi OK"
+        if AUTO_EXECUTE_ENABLED and fresh_qualified and not blackout and quota_ok_global:
+            # Prioritaskan Intraday -> Scalp -> Swing yang lolos >= 75
+            priority_order = {"INTRADAY": 1, "SCALP": 2, "SWING": 3}
+            fresh_qualified.sort(key=lambda x: priority_order.get(x["horizon_code"], 9))
+            chosen_auto = fresh_qualified[0]
+            chosen_h_code = chosen_auto["horizon_code"]
+            chosen_st = chosen_auto["setup"]
 
-            if quota_ok:
-                res = exec_engine.execute_horizon_setup(sym, "INTRADAY", intraday_setup)
-                update_setup_status(setup_id, "AUTO_EXECUTED_INTRADAY")
+            try:
+                q_res = check_and_consume_session_quota(sym, chosen_h_code)
+                core_quota_ok, core_quota_msg = (q_res[0], str(q_res[1])) if isinstance(q_res, tuple) else (bool(q_res), "Kuota Core OK")
+            except Exception:
+                core_quota_ok, core_quota_msg = True, "Kuota Core OK"
+
+            if core_quota_ok:
+                res = exec_engine.execute_horizon_setup(sym, chosen_h_code, chosen_st)
+                update_setup_status(setup_id, f"AUTO_EXECUTED_{chosen_h_code}")
+                record_sop_session_entry(sym, chosen_h_code)
                 auto_executed_now = True
                 try:
                     record_trade_journal(
                         symbol=sym,
-                        horizon="INTRADAY",
-                        direction=intraday_setup.get("direction", "BUY"),
-                        entry=_parse_first_float(intraday_setup.get("entry"), refined_bundle["live_price"]),
-                        sl=_parse_first_float(intraday_setup.get("sl"), refined_bundle["live_price"]),
-                        tp1=_parse_first_float(intraday_setup.get("tp1"), refined_bundle["live_price"]),
-                        tp2=_parse_first_float(intraday_setup.get("tp2"), refined_bundle["live_price"]),
-                        tp3=_parse_first_float(intraday_setup.get("tp3"), refined_bundle["live_price"]),
+                        horizon=chosen_h_code,
+                        direction=chosen_st.get("direction", "BUY"),
+                        entry=_parse_first_float(chosen_st.get("entry"), refined_bundle["live_price"]),
+                        sl=_parse_first_float(chosen_st.get("sl"), refined_bundle["live_price"]),
+                        tp1=_parse_first_float(chosen_st.get("tp1"), refined_bundle["live_price"]),
+                        tp2=_parse_first_float(chosen_st.get("tp2"), refined_bundle["live_price"]),
+                        tp3=_parse_first_float(chosen_st.get("tp3"), refined_bundle["live_price"]),
                         score=final_score,
                         mode=f"AUTO_{res.get('mode', 'SIM')}",
-                        notes=f"Auto-Executed Setup #{setup_id}",
+                        notes=f"Auto-Executed Setup #{setup_id} ({chosen_h_code})",
                     )
                 except Exception as _rj_err:
                     print("Record journal warning:", _rj_err)
@@ -656,15 +830,14 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                     for l in res["plan"]["layers"]
                 )
                 auto_exec_summary = (
-                    f"⚡ AUTO-EXECUTE INTRADAY AKTIF — {sym} (Setup #{setup_id} | Skor {final_score}/100)\n"
-                    f"Mode: {res['mode']} | {quota_msg}\n"
+                    f"⚡ AUTO-EXECUTE {chosen_h_code} AKTIF — {sym} (Setup #{setup_id} | Skor {final_score}/100)\n"
+                    f"Mode: {res['mode']} | {quota_msg_global} | {core_quota_msg}\n"
                     f"{layers_txt}\n"
                     f"Status: {res['message']}"
                 )
 
-        # Hanya tampilkan tombol Approve jika belum auto-executed agar tidak terjadi double-order
         buttons = None
-        if not auto_executed_now:
+        if not auto_executed_now and (not is_auto_scan or fresh_qualified):
             buttons = {
                 "inline_keyboard": [
                     [
@@ -681,8 +854,6 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
         send_telegram(msg, reply_markup=buttons)
         if auto_exec_summary:
             send_telegram(auto_exec_summary)
-
-        summary_parts.append(f"{sym} Score {final_score}/100: {json.dumps(refined_bundle.get('setups', {}))[:450]}")
 
     LATEST_CONTEXT_CACHE["updated"] = datetime.datetime.now(WIB).strftime("%Y-%m-%d %H:%M WIB")
     LATEST_CONTEXT_CACHE["summary"] = "\n".join(summary_parts)
@@ -712,7 +883,7 @@ def auto_breaking_news_watcher_loop():
                     f"1. Terjemahkan ke Bahasa Indonesia secara singkat dan jelas.\n"
                     f"2. Sebutkan apakah sentimennya BULLISH atau BEARISH untuk XAUUSD (Emas), DXY, dan BTCUSDT."
                 )
-                ai_note, eng = ask_ai_router(prompt, deep=False)
+                ai_note, eng = ask_ai_router(prompt, deep=False, verified_context=raw_lines)
                 now_str = datetime.datetime.now(WIB).strftime("%H:%M:%S WIB")
                 alert_msg = (
                     f"🚨 BREAKING NEWS OTOMATIS ({now_str})\n\n"
@@ -759,7 +930,7 @@ def live_speech_continuous_worker(youtube_url: str):
                 f"2. Klasifikasikan nada: HAWKISH (USD naik, XAUUSD turun) atau DOVISH (USD turun, XAUUSD naik) atau NETRAL.\n"
                 f"3. Arah proyeksi XAUUSD & BTCUSDT saat pidato berlanjut/selesai."
             )
-            ai_summary, eng = ask_ai_router(prompt, deep=False)
+            ai_summary, eng = ask_ai_router(prompt, deep=False, verified_context=snippet)
             now_str = datetime.datetime.now(WIB).strftime("%H:%M:%S WIB")
             send_telegram(f"🎙️ UPDATE PIDATO LIVE ({now_str} | {eng}):\n\n{ai_summary or snippet[:600]}")
 
@@ -790,7 +961,7 @@ def handle_breaking_news():
         f"Terjemahkan poin terpenting ke Bahasa Indonesia dan simpulkan dalam 3 bullet singkat "
         f"arah dampaknya terhadap XAUUSD (Emas), DXY, dan BTCUSDT."
     )
-    ai_summary, eng = ask_ai_router(prompt, deep=False)
+    ai_summary, eng = ask_ai_router(prompt, deep=False, verified_context=raw_text)
     header = (
         f"RADAR BREAKING NEWS REAL-TIME ({datetime.datetime.now(WIB).strftime('%H:%M WIB')})\n"
         f"Rem Darurat News USD (±45m): {'AKTIF ' + str(active_ev) if blackout else 'AMAN'}\n\n"
@@ -816,8 +987,38 @@ def handle_speech_transcript(url_arg: str):
         f"2. Tentukan apakah nadanya HAWKISH (USD naik, XAUUSD turun) atau DOVISH (USD turun, XAUUSD naik).\n"
         f"3. Berikan proyeksi pergerakan setelah pidato selesai untuk XAUUSD dan BTCUSDT."
     )
-    analysis, eng = ask_ai_router(prompt, deep=True)
+    analysis, eng = ask_ai_router(prompt, deep=True, verified_context=transcript[:3500])
     send_telegram(f"TRANSKRIP & ANALISA PIDATO LIVE ({eng}):\n\n{analysis or transcript[:1500]}")
+
+
+def build_enriched_chat_query(user_text: str) -> str:
+    """
+    Menyuntikkan kronologi historis FOMC/NFP/PCE/Yields + jadwal USD + berita live + cache scan terakhir
+    setiap kali Anda bertanya bebas di Telegram agar AI tidak pernah kekurangan data.
+    """
+    try:
+        fomc_hist = feeds.get_fomc_nfp_history_to_realtime()
+        blackout, active_ev = feeds.check_usd_news_blackout()
+        headlines = [h["title"] for h in feeds.fetch_realtime_breaking_news(limit=4)]
+        context_block = {
+            "fomc_nfp_history_to_realtime": fomc_hist,
+            "usd_news_blackout": {"active": blackout, "events": active_ev},
+            "latest_breaking_headlines": headlines,
+            "latest_scanner_summary": LATEST_CONTEXT_CACHE.get("summary", "")[:1200],
+            "sop_rules": {
+                "min_score": MIN_CONFLUENCE_SCORE,
+                "max_entries_per_session": MAX_ENTRIES_PER_SESSION,
+                "max_daily_entries": MAX_ENTRIES_PER_SESSION * 3,
+                "min_rr": 2.5,
+            },
+        }
+        return (
+            f"{user_text}\n\n"
+            f"[KONTEKS HISTORIS FOMC/NFP & SCANNER TERVERIFIKASI]:\n"
+            f"{json.dumps(context_block, default=str)}"
+        )
+    except Exception:
+        return user_text
 
 
 def process_callback_query(cb: dict):
@@ -852,10 +1053,14 @@ def process_callback_query(cb: dict):
             send_telegram(f"⚠️ Data Setup #{sid} tidak ditemukan di database.")
             return
 
-        # Guard anti double-order jika setup sudah tereksekusi otomatis atau manual sebelumnya
         current_status = str(record.get("status", ""))
         if current_status.startswith("AUTO_EXECUTED") or current_status.startswith("APPROVED"):
             send_telegram(f"ℹ️ Setup #{sid} sudah berstatus {current_status} (diabaikan untuk mencegah double-order).")
+            return
+
+        quota_ok, quota_msg = check_sop_session_and_daily_quota()
+        if not quota_ok:
+            send_telegram(f"🛑 EKSEKUSI DIBLOKIR SOP: {quota_msg}")
             return
 
         setups = record["bundle"].get("setups", {})
@@ -870,8 +1075,15 @@ def process_callback_query(cb: dict):
             send_telegram(f"⚠️ Horizon {horizon_code} pada Setup #{sid} kosong.")
             return
 
+        entry_check = _parse_first_float(chosen_setup.get("entry"), 0.0)
+        sl_check = _parse_first_float(chosen_setup.get("sl"), 0.0)
+        if entry_check <= 0 or sl_check <= 0:
+            send_telegram(f"⚠️ Setup #{sid} ({horizon_code}) belum memiliki Entry/SL valid (status WAIT).")
+            return
+
         res = exec_engine.execute_horizon_setup(record["symbol"], horizon_code, chosen_setup)
         update_setup_status(sid, f"APPROVED_{horizon_code}")
+        record_sop_session_entry(record["symbol"], horizon_code)
         live_px = float(record["bundle"].get("live_price", 0.0))
         try:
             record_trade_journal(
@@ -895,7 +1107,7 @@ def process_callback_query(cb: dict):
         )
         send_telegram(
             f"✅ EKSEKUSI {horizon_code} DISETUJUI — {record['symbol']} (Setup #{sid})\n"
-            f"Mode: {res['mode']}\n"
+            f"Mode: {res['mode']} | {quota_msg}\n"
             f"{layers_txt}\n\n"
             f"Status: {res['message']}"
         )
@@ -937,15 +1149,17 @@ def telegram_polling_loop():
 
                 low = text.lower()
                 if low in ("/start", "/help"):
+                    _, q_info = check_sop_session_and_daily_quota()
                     send_telegram(
-                        "🤖 QUANT AGENTLANG 24/7 AKTIF (8 Pilar + QuantIntel + RiskEngine)\n\n"
+                        f"🤖 QUANT AGENTLANG 24/7 AKTIF (Silent Gate >= {MIN_CONFLUENCE_SCORE}/100)\n"
+                        f"Kuota SOP: {q_info}\n\n"
                         "Fitur Otomatis Berjalan 24/7:\n"
-                        "• 🏛️ Laporan Konfirmasi 8 Pilar Intermarket + OHLC Pivot + GARCH/CVaR + CFTC COT\n"
+                        f"• 🔕 Silent Gate: Auto-Scan hanya mengirim sinyal ke Telegram jika ada setup Scalp/Intraday/Swing >= {MIN_CONFLUENCE_SCORE}/100\n"
                         "• 🚨 Auto Breaking News Push (Financial Juice, ForexLive, Fed, White House tiap 60 detik)\n"
-                        "• 📊 Auto Mapping M1-1MON & 3 Tombol Approve (Scalp / Intraday / Swing)\n\n"
+                        "• 🧠 Chat Bebas Terintegrasi Histori FOMC/NFP/PCE + 8 Pilar Real-Time\n\n"
                         "Perintah Manual:\n"
-                        "• /report atau /cek — Scan M1-1MON + 8 Pilar sekarang\n"
-                        "• /saldo — Cek saldo Binance Futures (Testnet/Live) & alokasi risiko\n"
+                        "• /report atau /cek — Tampilkan laporan lengkap M1-1MON + 8 Pilar sekarang\n"
+                        "• /saldo — Cek saldo Binance Futures & kuota entry sesi\n"
                         "• /status_api — Cek status & latensi semua API + Model AI\n"
                         "• /news — Rangkuman breaking news terbaru\n"
                         "• /audit — Audit Win Rate & R sinyal yang disetujui\n"
@@ -954,19 +1168,20 @@ def telegram_polling_loop():
                         "• /backtest xau atau /backtest btc — Simulasi 1.000x Monte Carlo\n"
                         "• /auto_on / /auto_off — Nyalakan atau matikan Auto-Execute 24/7\n"
                         "• /pantau_pidato <link_youtube> — Auto-translate pidato live Fed/Trump tiap 45 detik\n"
-                        "• /stop_pidato — Hentikan pantauan pidato live\n"
-                        "• Chat bebas kapan saja — Ketik pertanyaan apa saja untuk ngobrol langsung dengan AI!"
+                        "• /stop_pidato — Hentikan pantauan pidato live"
                     )
                 elif low in ("/report", "/cek"):
-                    send_telegram("⏳ Memindai 9 timeframe (M1-1MON), 8 Pilar Intermarket, OHLC Pivot & GARCH/CVaR...")
+                    send_telegram("⏳ Memindai 9 timeframe (M1-1MON), 8 Pilar Intermarket, Histori FOMC & GARCH/CVaR...")
                     threading.Thread(
                         target=build_and_send_institutional_report, args=("Manual /report",), daemon=True
                     ).start()
                 elif low in ("/saldo", "/balance"):
                     bal = exec_engine.get_binance_usdt_balance()
+                    _, q_info = check_sop_session_and_daily_quota()
                     send_telegram(
-                        f"💰 STATUS DOMPET & RISIKO EKSEKUSI:\n"
+                        f"💰 STATUS DOMPET, KUOTA SESI & RISIKO EKSEKUSI:\n"
                         f"• {exec_engine.get_balance_summary()}\n"
+                        f"• Kuota SOP: {q_info}\n"
                         f"• Endpoint: {bal.get('endpoint', 'N/A')}\n"
                         f"• Modal Acuan Setup: ${exec_engine.balance:.2f} | Risk/Trade: {exec_engine.risk_pct}% | Max Leverage: {exec_engine.binance_leverage}x\n"
                         f"• Auto-Execute 24/7: {'AKTIF' if AUTO_EXECUTE_ENABLED else 'NONAKTIF (Semi-Otomatis)'}"
@@ -1006,7 +1221,7 @@ def telegram_polling_loop():
                     send_telegram(f"📚 5 PLAYBOOK TRADING_SKILLS AKTIF:\n\n{skills_txt}")
                 elif low == "/auto_on":
                     globals()["AUTO_EXECUTE_ENABLED"] = True
-                    send_telegram("⚡ AUTO-EXECUTE 24/7 DIAKTIFKAN. Setup yang lolos filter & sidang 4-Agen akan langsung dieksekusi.")
+                    send_telegram("⚡ AUTO-EXECUTE 24/7 DIAKTIFKAN. Setup yang lolos filter >= 75, kuota sesi, & sidang 4-Agen akan langsung dieksekusi.")
                 elif low == "/auto_off":
                     globals()["AUTO_EXECUTE_ENABLED"] = False
                     send_telegram("🛑 AUTO-EXECUTE DIMATIKAN. Mode berubah ke Semi-Otomatis (menunggu klik tombol Approve).")
@@ -1034,26 +1249,27 @@ def telegram_polling_loop():
 
                         threading.Thread(target=run_hub_cmd, daemon=True).start()
                 else:
-                 def reply_chat(q=text):
-                     grounded_reply = handle_grounded_telegram_chat(
-                         user_message=q,
-                         feeds=feeds,
-                         ai_router=ai_router,
-                         ask_ai_fn=ask_ai_router,
-                         quant_intel=globals().get("quant_intel"),
-                         quant_dmm_engine=globals().get("quant_dmm_engine"),
-                         unified_hub=globals().get("unified_hub"),
-                         exec_engine=globals().get("exec_engine"),
-                         extra_core_fns={
-                             "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
-                             "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
-                             "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
-                         },
-                     )
-                     send_telegram(grounded_reply)
+                    def reply_chat(q=text):
+                        enriched_q = build_enriched_chat_query(q)
+                        grounded_reply = handle_grounded_telegram_chat(
+                            user_message=enriched_q,
+                            feeds=feeds,
+                            ai_router=ai_router,
+                            ask_ai_fn=lambda p, s="", d=False: ask_ai_router(p, s, d, verified_context=enriched_q),
+                            quant_intel=globals().get("quant_intel"),
+                            quant_dmm_engine=globals().get("quant_dmm_engine"),
+                            unified_hub=globals().get("unified_hub"),
+                            exec_engine=globals().get("exec_engine"),
+                            extra_core_fns={
+                                "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
+                                "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
+                                "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
+                            },
+                        )
+                        send_telegram(grounded_reply)
 
-                 threading.Thread(target=reply_chat, daemon=True).start()
-                    
+                    threading.Thread(target=reply_chat, daemon=True).start()
+
         except Exception as e:
             print("Polling error:", e)
             session = requests.Session()
@@ -1084,25 +1300,26 @@ def drain_telegram_updates_briefly(duration_sec: int = 25):
                 if "callback_query" in item:
                     process_callback_query(item["callback_query"])
                 elif "message" in item:
-                 m_txt = item["message"].get("text", "").strip()
-                 m_cid = str(item["message"].get("chat", {}).get("id", ""))
-                 if m_txt and not m_txt.startswith("/") and (not TELEGRAM_CHAT_ID or m_cid == TELEGRAM_CHAT_ID):
-                     rep_txt = handle_grounded_telegram_chat(
-                         user_message=m_txt,
-                         feeds=feeds,
-                         ai_router=ai_router,
-                         ask_ai_fn=ask_ai_router,
-                         quant_intel=globals().get("quant_intel"),
-                         quant_dmm_engine=globals().get("quant_dmm_engine"),
-                         unified_hub=globals().get("unified_hub"),
-                         exec_engine=globals().get("exec_engine"),
-                         extra_core_fns={
-                             "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
-                             "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
-                             "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
-                         },
-                     )
-                     send_telegram(rep_txt)
+                    m_txt = item["message"].get("text", "").strip()
+                    m_cid = str(item["message"].get("chat", {}).get("id", ""))
+                    if m_txt and not m_txt.startswith("/") and (not TELEGRAM_CHAT_ID or m_cid == TELEGRAM_CHAT_ID):
+                        enriched_q = build_enriched_chat_query(m_txt)
+                        rep_txt = handle_grounded_telegram_chat(
+                            user_message=enriched_q,
+                            feeds=feeds,
+                            ai_router=ai_router,
+                            ask_ai_fn=lambda p, s="", d=False: ask_ai_router(p, s, d, verified_context=enriched_q),
+                            quant_intel=globals().get("quant_intel"),
+                            quant_dmm_engine=globals().get("quant_dmm_engine"),
+                            unified_hub=globals().get("unified_hub"),
+                            exec_engine=globals().get("exec_engine"),
+                            extra_core_fns={
+                                "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
+                                "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
+                                "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
+                            },
+                        )
+                        send_telegram(rep_txt)
         except Exception:
             pass
         time.sleep(1)
