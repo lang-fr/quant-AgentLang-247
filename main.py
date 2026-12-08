@@ -1308,27 +1308,41 @@ def telegram_polling_loop():
                         threading.Thread(target=run_hub_cmd, daemon=True).start()
                 else:
                     def reply_chat(q=text):
-                        enriched_q = build_enriched_chat_query(q)
-                        grounded_reply = handle_grounded_telegram_chat(
-                            user_message=enriched_q,
-                            feeds=feeds,
-                            ai_router=ai_router,
-                            ask_ai_fn=lambda p, s="", d=False, **kw: ask_ai_router(
-                                p,
-                                kw.get("system_instruction", s),
-                                kw.get("prefer_deep_reasoning", d),
-                                verified_context=kw.get("verified_context", enriched_q),
-                            ),
-                            quant_intel=globals().get("quant_intel"),
-                            quant_dmm_engine=globals().get("quant_dmm_engine"),
-                            unified_hub=globals().get("unified_hub"),
-                            exec_engine=globals().get("exec_engine"),
-                            extra_core_fns={
-                                "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
-                                "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
-                                "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
-                            },
-                        )
+                        try:
+                            enriched_q = build_enriched_chat_query(q)
+                            grounded_reply = handle_grounded_telegram_chat(
+                                user_message=enriched_q,
+                                feeds=feeds,
+                                ai_router=ai_router,
+                                ask_ai_fn=lambda p, s="", d=False, **kw: ask_ai_router(
+                                    p,
+                                    kw.get("system_instruction", s),
+                                    kw.get("prefer_deep_reasoning", d),
+                                    verified_context=kw.get("verified_context", enriched_q),
+                                ),
+                                quant_intel=globals().get("quant_intel"),
+                                quant_dmm_engine=globals().get("quant_dmm_engine"),
+                                unified_hub=globals().get("unified_hub"),
+                                exec_engine=globals().get("exec_engine"),
+                                extra_core_fns={
+                                    "fetch_deribit_options_btc": globals().get("fetch_deribit_options_btc"),
+                                    "fetch_cmc_global_metrics": globals().get("fetch_cmc_global_metrics"),
+                                    "fetch_blockworks_intel": globals().get("fetch_blockworks_intel"),
+                                },
+                            )
+                        except Exception as _ce:
+                            grounded_reply = ""
+                            print(f"[CHAT ERR] {_ce}")
+
+                        if not grounded_reply or not str(grounded_reply).strip():
+                            snap = globals().get("LAST_SCAN_SNAPSHOT") or {}
+                            grounded_reply = (
+                                "⚠️ Mode Fallback Chat (Kuota LLM 429 / Limit)\n"
+                                f"• Pertanyaan: {q}\n"
+                                "• Status: Layanan breaking news & scan tetap aktif, namun kuota API Gemini sedang kena limit (HTTP 429).\n"
+                                f"• Snapshot Terakhir: {str(snap)[:600] if snap else 'Belum ada snapshot tersimpan (coba /report atau cek API key Gemini/Groq/Anthropic).'}"
+                            )
+
                         send_telegram(grounded_reply)
 
                     threading.Thread(target=reply_chat, daemon=True).start()
