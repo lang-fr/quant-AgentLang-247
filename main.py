@@ -745,8 +745,24 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                 reg_g = hub_res.get("regime_and_guards", {})
                 r_verd = hub_res.get("risk_verdict", {})
 
+                ct_res = ct_engine.run_adversarial_critical_thinking(
+                    symbol=sym,
+                    smc_bundle=refined_bundle,
+                    three_pillars=dmm_cached,
+                    macro_quant_intel=asset_q,
+                    intermarket=q_scan.get("intermarket_correlation", {}),
+                    regime_info=reg_g,
+                    base_score=score,
+                    ai_router=ai_router,
+                )
+                if not ct_res.get("passed", True):
+                    passed = False
+                    errors.extend(ct_res.get("contradictions", ["Gagal uji debat Critical Thinking"]))
+
                 if isinstance(j_audit.get("final_score"), (int, float)):
                     final_score = int(j_audit["final_score"])
+                if isinstance(ct_res.get("critical_score"), (int, float)):
+                    final_score = min(final_score, int(ct_res["critical_score"]))
                 if not j_audit.get("approved_high_prob", True):
                     passed = False
                     errors = list(errors) + list(j_audit.get("red_flags", []))[:2]
@@ -754,17 +770,19 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                     passed = False
                     errors = list(errors) + list(add_guard.get("extra_warnings", []))
 
+                ct_issues = ct_res.get("contradictions", []) + ct_res.get("hallucination_traps", [])
                 hub_extra_lines = [
                     "",
-                    "🛡️ KONFIRMASI TAMBAHAN UNIFIED HUB 360°:",
-                    f"• Playbook & Sesi WIB: {hub_res.get('active_playbook', '-')} | {add_guard.get('wib_session', '-')}",
+                    "🛡️ KONFIRMASI TAMBAHAN UNIFIED HUB 360° & CRITICAL THINKING:",
+                    f"• Playbook & Sesi WIB: {hub_res.get('active_playbook', '-')} | {ct_res.get('wib_clock', {}).get('session', add_guard.get('wib_session', '-'))}",
                     f"• Regime ADX/RSI: {reg_g.get('regime', '-')} (ADX H1: {reg_g.get('adx_h1', '-')} | RSI H1: {reg_g.get('rsi_h1', '-')} | Spike Z: {reg_g.get('z_score_h1', '-')})",
                     f"• Sentimen Realtime: Fear & Greed {r_sent.get('fear_greed_value', '-')} ({r_sent.get('fear_greed_label', '-')}) | OKX L/S: {r_sent.get('okx_btc_long_short_ratio', 'N/A')}",
-                    f"• Dewan Juri 4-Agen: Skor Final {final_score}/100 ({j_audit.get('status_label', '-')}) | Red Flags: {', '.join(j_audit.get('red_flags', [])) or 'NIHIL'}",
+                    f"• Dewan Juri & Critical Score: Skor Final {final_score}/100 (CT: {ct_res.get('critical_score', final_score)}/100) | Status CT: {'PASS' if ct_res.get('passed', True) else 'HOLD'}",
+                    f"• Celah / Red Flags: {', '.join(dict.fromkeys(ct_issues + list(j_audit.get('red_flags', [])))) or 'NIHIL'}",
                     f"• Risk Engine CRO: {r_verd.get('reason', '-')}",
                 ]
             except Exception as _hub_err:
-                print(f"[WARN] UnifiedHub enrichment {sym}: {_hub_err}")
+                print(f"[WARN] UnifiedHub/CriticalThinking enrichment {sym}: {_hub_err}")
 
         setup_id = save_setup_bundle(sym, refined_bundle["live_price"], final_score, refined_bundle)
         msg, qualified_horizons = format_asset_report(
