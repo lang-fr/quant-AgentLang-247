@@ -128,7 +128,7 @@ class FlagshipAIRouter:
             if res:
                 label = f"{model_name} (Thinking {self.thinking_level})" if model_name.startswith("gemini-3") else model_name
                 return res, label
-            if code in (401, 403):
+            if code in (401, 403, 429):
                 break
         return None, ""
 
