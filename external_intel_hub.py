@@ -1,6 +1,7 @@
 import os
 import time
 import asyncio
+from contextlib import AsyncExitStack
 from typing import Dict, Tuple, List
 import requests
 import feedparser
@@ -39,18 +40,6 @@ def _unwrap_exception(exc: BaseException) -> str:
 class ExternalIntelHub:
     """Penghubung MCP Server, REST API & RSS Institusional untuk AI Agent Trading."""
 
-    async def _open_stream(self, url: str, headers: Dict[str, str] | None = None):
-        if headers and httpx is not None:
-            async with httpx.AsyncClient(headers=headers, timeout=12.0) as http_client:
-                try:
-                    async with mcp_http_client(url, http_client=http_client) as streams:
-                        yield streams
-                        return
-                except TypeError:
-                    pass
-        async with mcp_http_client(url) as streams:
-            yield streams
-
     async def _probe_mcp_endpoint(
         self,
         url: str,
@@ -60,19 +49,35 @@ class ExternalIntelHub:
         t0 = time.perf_counter()
         try:
             async with asyncio.timeout(12):
-                async for streams in self._open_stream(url, headers=headers):
+                async with AsyncExitStack() as stack:
+                    streams = None
+                    if headers and httpx is not None:
+                        http_client = await stack.enter_async_context(
+                            httpx.AsyncClient(headers=headers, timeout=12.0)
+                        )
+                        try:
+                            streams = await stack.enter_async_context(
+                                mcp_http_client(url, http_client=http_client)
+                            )
+                        except TypeError:
+                            streams = None
+                    if streams is None:
+                        streams = await stack.enter_async_context(mcp_http_client(url))
+
                     read_stream, write_stream = streams[0], streams[1]
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        tools_res = await session.list_tools()
-                        tool_count = len(getattr(tools_res, "tools", []))
-                        ms = int((time.perf_counter() - t0) * 1000)
-                        return True, f"Aktif ({tool_count} MCP tools siap)", ms
+                    session = await stack.enter_async_context(
+                        ClientSession(read_stream, write_stream)
+                    )
+                    await session.initialize()
+                    tools_res = await session.list_tools()
+                    tool_count = len(getattr(tools_res, "tools", []))
+                    ms = int((time.perf_counter() - t0) * 1000)
+                    return True, f"Aktif ({tool_count} MCP tools siap)", ms
         except Exception as e:
             ms = int((time.perf_counter() - t0) * 1000)
             detail = _unwrap_exception(e)
             low = detail.lower()
-            if ("401" in low or "403" in low or "unauthorized" in low) and oauth_hint:
+            if ("401" in low or "403" in low or "unauthorized" in low or "server returned an error" in low) and oauth_hint:
                 return False, oauth_hint, ms
             return False, f"Gagal MCP: {detail[:100]}", ms
 
@@ -148,15 +153,14 @@ class ExternalIntelHub:
             wm_task = self._probe_mcp_endpoint(WORLDMONITOR_MCP_URL)
             bn_task = self._probe_mcp_endpoint(
                 BINANCE_MCP_URL,
-                oauth_hint="Butuh OAuth Browser (401) — gunakan Binance Futures API di atas",
+                oauth_hint="Butuh OAuth Browser — gunakan Binance Futures API utama",
             )
             bw_task = self._probe_mcp_endpoint(
                 BLOCKWORKS_MCP_URL,
                 headers=bw_headers,
-                oauth_hint="MCP butuh OAuth Browser (401)",
+                oauth_hint="MCP butuh OAuth Browser",
             )
-            wm_res, bn_res, bw_res = await asyncio.gather(wm_task, bn_task, bw_task)
-            return wm_res, bn_res, bw_res
+            return await asyncio.gather(wm_task, bn_task, bw_task)
 
         wm_res, bn_res, bw_res = asyncio.run(_run_all())
         if not bw_res[0]:
