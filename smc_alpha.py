@@ -12,13 +12,14 @@ class InstitutionalSMCAlphaEngine:
       1. Institutional Order Flow + Liquidity Sweep + SMC/ICT (OB, Breaker Block, FVG, 50% CE, Fib OTE, Killzones, SMT)
       2. Multi-Timeframe Confluence Pullback (MCP) + Validasi Candle Penutup (Engulfing / Pin Bar / Breakout-Retest)
       3. AI-Enhanced Breakout + Volume Z-Score + CVD + Absorption di Area Sweep
+      4. Strict Anti-Forced Signal Gate: Wajib WAIT_STRUCTURE jika H1 vs H4 berlawanan arah atau anchor TF belum sepakat.
     """
 
     TF_ORDER = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "1MON"]
 
     def __init__(self):
         self.min_rr = 2.5
-        self.min_confluence_score = 65
+        self.min_confluence_score = 75
         self.wib = pytz.timezone("Asia/Jakarta")
         self.asset_telemetry = {}
         self._cycle_ohlc_cache: dict[tuple[str, str], list[dict]] = {}
@@ -375,7 +376,6 @@ class InstitutionalSMCAlphaEngine:
         lower_wick = min(last["open"], last["close"]) - last["low"]
         body_ratio = body / rng
 
-        # Absorption: volume tinggi/menyerap, delta agresif melawan pergerakan bersih atau body kecil tertahan likuiditas
         bull_absorption = (vol_zscore >= 1.1) and (body_ratio <= 0.42) and (lower_wick >= body * 1.4) and (last["close"] >= prev["low"])
         bear_absorption = (vol_zscore >= 1.1) and (body_ratio <= 0.42) and (upper_wick >= body * 1.4) and (last["close"] <= prev["high"])
         absorption = bool(bull_absorption or bear_absorption or ((vol_zscore >= 1.3) and (body_ratio < 0.32)))
@@ -612,7 +612,7 @@ class InstitutionalSMCAlphaEngine:
         if len(bars) < 15:
             return {
                 "is_fallback": True,
-                "bias": fallback_bias if fallback_bias in ("BULLISH", "BEARISH") else "NEUTRAL",
+                "bias": "NEUTRAL",
                 "swing_high": 0.0,
                 "swing_low": 0.0,
                 "equilibrium": 0.0,
@@ -698,7 +698,10 @@ class InstitutionalSMCAlphaEngine:
             active_strategy_tag = f"Strat-2: MCP Bearish ({pois['dealing_zone']})"
             sweep_tag = "Bearish BOS + Negative CVD"
         else:
-            bias = fallback_bias if fallback_bias in ("BULLISH", "BEARISH") else "NEUTRAL"
+            # Jangan paksa mewarisi fallback_bias saat struktur candle sebenarnya choppy/netral
+            bias = "NEUTRAL"
+            active_strategy_tag = "NO_CLEAR_STRUCTURE"
+            sweep_tag = "Ranging / Choppy (Neutral)"
 
         return {
             "is_fallback": False,
@@ -712,6 +715,13 @@ class InstitutionalSMCAlphaEngine:
             **qf,
             **pois,
         }
+
+    def _has_h1_h4_conflict(self, tf_stats: dict) -> tuple[bool, str]:
+        h1_bias = tf_stats.get("H1", {}).get("bias", "NEUTRAL")
+        h4_bias = tf_stats.get("H4", {}).get("bias", "NEUTRAL")
+        if {h1_bias, h4_bias} == {"BULLISH", "BEARISH"}:
+            return True, f"CONFLICT_H1_{h1_bias}_VS_H4_{h4_bias}"
+        return False, "ALIGNED_OR_NEUTRAL"
 
     def _get_horizon_bounds(self, symbol: str, horizon_mode: str, live_price: float) -> tuple[float, float, float]:
         is_xau = "XAU" in symbol.upper()
@@ -778,7 +788,6 @@ class InstitutionalSMCAlphaEngine:
                     dist = (live_price - px) if is_buy else (px - live_price)
                     min_dist = -(tf_stats.get("M5", {}).get("atr", 0.0) * 0.35) if horizon_mode in ("SCALP", "INTRADAY") else 0.0
                     if min_dist <= dist <= max_pullback:
-                        # Validasi jarak SL agar tetap rapat dan tidak melampaui max_sl
                         if is_buy:
                             est_sl_dist = (px - float(poi["zone_bot"])) + (min_sl * 0.35)
                         else:
@@ -846,7 +855,6 @@ class InstitutionalSMCAlphaEngine:
         m5 = tf_stats.get("M5", {})
         m5_atr = max(float(m5.get("atr", 0.0)), live_price * 0.0005)
 
-        # Invalidation ketat jika harga sudah menembus SL sebelum entry limit terpicu
         sl_breached = (live_price <= sl) if is_buy else (live_price >= sl)
         if sl_breached:
             return {
@@ -873,7 +881,6 @@ class InstitutionalSMCAlphaEngine:
             or (not is_buy and (m1.get("bear_absorption") or m5.get("bear_absorption") or (m1.get("absorption") and m1.get("cvd", 0.0) <= 0)))
         )
 
-        # Wajib ada LTF shift/displacement + konfirmasi penutupan candle atau absorption di dekat POI
         if near_poi and (ltf_shift or ltf_displacement) and (candle_close_ok or absorption_ok):
             tag = m5.get("pa_signal") if m5.get("close_confirmed") else ("ABSORPTION_SWEEP" if absorption_ok else "LTF_SHIFT_DISP")
             return {
@@ -906,33 +913,79 @@ class InstitutionalSMCAlphaEngine:
         ob_heatmap: dict,
         extra_intel: dict,
     ) -> dict:
-        anchor_bull = sum(1 for tf in anchor_tfs if tf_stats[tf]["bias"] == "BULLISH")
-        anchor_bear = sum(1 for tf in anchor_tfs if tf_stats[tf]["bias"] == "BEARISH")
+        rr_map = {
+            "SCALP": (1.5, 2.5, 4.0),
+            "INTRADAY": (1.5, 3.0, 5.0),
+            "SWING": (2.0, 4.5, 8.0),
+            "HOLD": (2.5, 5.5, 10.0),
+        }
+        rr_tp1, rr_tp2, rr_tp3 = rr_map.get(horizon_mode, (1.5, 3.0, 5.0))
 
-        if anchor_bull > anchor_bear:
-            direction = "BUY LIMIT (SNIPER)"
-            target_bias = "BULLISH"
-        elif anchor_bear > anchor_bull:
-            direction = "SELL LIMIT (SNIPER)"
-            target_bias = "BEARISH"
-        elif macro_bias in ("BULLISH", "BEARISH"):
-            direction = "BUY LIMIT (SNIPER)" if macro_bias == "BULLISH" else "SELL LIMIT (SNIPER)"
-            target_bias = macro_bias
-        else:
-            all_bull = sum(1 for tf in tf_group if tf_stats[tf]["bias"] == "BULLISH")
-            all_bear = sum(1 for tf in tf_group if tf_stats[tf]["bias"] == "BEARISH")
-            if all_bull >= all_bear:
-                direction = "BUY LIMIT (SNIPER)"
-                target_bias = "BULLISH"
-            else:
-                direction = "SELL LIMIT (SNIPER)"
-                target_bias = "BEARISH"
-
-        aligned = sum(1 for tf in tf_group if tf_stats[tf]["bias"] == target_bias)
         chain_tokens = [
             f"{tf}{'↑' if tf_stats[tf]['bias'] == 'BULLISH' else ('↓' if tf_stats[tf]['bias'] == 'BEARISH' else '→')}"
             for tf in tf_group
         ]
+        lead_anchor = anchor_tfs[-1]
+        anchor_st = tf_stats[lead_anchor]
+        smt_lbl = extra_intel.get("smt", {}).get("smt_label", "SMT Netral")
+        kz_lbl = extra_intel.get("kz", {}).get("killzone", "ACTIVE")
+        hybrid_tag = f"{anchor_st.get('active_strategy_tag', 'MCP')} | Zone:{anchor_st.get('dealing_zone', 'EQ')}"
+
+        def _make_wait_response(wait_reason: str, aligned_num: int = 0) -> dict:
+            return {
+                "horizon_mode": horizon_mode,
+                "status": "WAIT_STRUCTURE",
+                "poi_verified": False,
+                "micro_confirmed": False,
+                "invalidated": False,
+                "micro_status": "WAIT_STRUCTURE_ALIGNMENT",
+                "hybrid_strategy": hybrid_tag,
+                "direction": "WAIT",
+                "rr": f"1 : {rr_tp2} (TP2) / 1 : {rr_tp3} (TP3)",
+                "tf_chain": " ".join(chain_tokens),
+                "aligned_count": f"{aligned_num}/{len(tf_group)} TF",
+                "entry": 0.0,
+                "sl": 0.0,
+                "tp1": 0.0,
+                "tp2": 0.0,
+                "tp3": 0.0,
+                "reason": (
+                    f"[{hybrid_tag}] {smt_lbl} | {kz_lbl} | "
+                    f"Status: WAIT_STRUCTURE ({wait_reason})"
+                ),
+            }
+
+        # 1. Blokir mutlak jika H1 dan H4 berlawanan arah (untuk SCALP & INTRADAY)
+        h1_h4_conflict, conflict_tag = self._has_h1_h4_conflict(tf_stats)
+        if horizon_mode in ("SCALP", "INTRADAY") and h1_h4_conflict:
+            return _make_wait_response(f"H1 & H4 Berlawanan Arah ({conflict_tag}) - Dilarang Paksa Entry")
+
+        # 2. Anchor TFs wajib satu suara (tidak boleh berlawanan atau netral semua)
+        anchor_bull = sum(1 for tf in anchor_tfs if tf_stats[tf]["bias"] == "BULLISH")
+        anchor_bear = sum(1 for tf in anchor_tfs if tf_stats[tf]["bias"] == "BEARISH")
+
+        if anchor_bull > 0 and anchor_bear > 0:
+            return _make_wait_response(
+                f"Anchor TF ({'/'.join(anchor_tfs)}) Bentrok ({anchor_bull} Bull vs {anchor_bear} Bear)"
+            )
+        if anchor_bull == 0 and anchor_bear == 0:
+            return _make_wait_response(
+                f"Anchor TF ({'/'.join(anchor_tfs)}) Belum Ada Arah Jelas (NEUTRAL)"
+            )
+
+        if anchor_bull > 0:
+            direction = "BUY LIMIT (SNIPER)"
+            target_bias = "BULLISH"
+        else:
+            direction = "SELL LIMIT (SNIPER)"
+            target_bias = "BEARISH"
+
+        # 3. Untuk SCALP, dilarang melawan tren H4 jika H4 sudah punya arah tegas
+        h4_bias = tf_stats.get("H4", {}).get("bias", "NEUTRAL")
+        if horizon_mode == "SCALP" and h4_bias in ("BULLISH", "BEARISH") and h4_bias != target_bias:
+            return _make_wait_response(f"M15 ({target_bias}) Melawan Struktur H4 ({h4_bias})")
+
+        aligned = sum(1 for tf in tf_group if tf_stats[tf]["bias"] == target_bias)
 
         poi_res = self._select_structural_poi_and_sl(
             symbol=symbol,
@@ -944,46 +997,12 @@ class InstitutionalSMCAlphaEngine:
             ob_heatmap=ob_heatmap,
         )
 
-        rr_map = {
-            "SCALP": (1.5, 2.5, 4.0),
-            "INTRADAY": (1.5, 3.0, 5.0),
-            "SWING": (2.0, 4.5, 8.0),
-            "HOLD": (2.5, 5.5, 10.0),
-        }
-        rr_tp1, rr_tp2, rr_tp3 = rr_map.get(horizon_mode, (1.5, 3.0, 5.0))
-
-        lead_anchor = anchor_tfs[-1]
-        anchor_st = tf_stats[lead_anchor]
         m1_st = tf_stats["M1"]
-        smt_lbl = extra_intel.get("smt", {}).get("smt_label", "SMT Netral")
-        kz_lbl = extra_intel.get("kz", {}).get("killzone", "ACTIVE")
         abs_tag = "ABS:YES" if (m1_st.get("absorption") or tf_stats.get("M5", {}).get("absorption")) else "ABS:NO"
         of_tag = f"CVD:{'POS' if m1_st['cvd'] >= 0 else 'NEG'} {abs_tag} VWAP_Z:{m1_st['vwap_z']}"
-        hybrid_tag = f"{anchor_st.get('active_strategy_tag', 'MCP')} | Zone:{anchor_st.get('dealing_zone', 'EQ')}"
 
         if not poi_res["poi_verified"]:
-            return {
-                "horizon_mode": horizon_mode,
-                "status": "WAIT_STRUCTURE",
-                "poi_verified": False,
-                "micro_confirmed": False,
-                "invalidated": False,
-                "micro_status": "NO_VALID_HTF_POI",
-                "hybrid_strategy": hybrid_tag,
-                "direction": direction,
-                "rr": f"1 : {rr_tp2} (TP2) / 1 : {rr_tp3} (TP3)",
-                "tf_chain": " ".join(chain_tokens),
-                "aligned_count": f"{aligned}/{len(tf_group)} TF",
-                "entry": 0.0,
-                "sl": 0.0,
-                "tp1": 0.0,
-                "tp2": 0.0,
-                "tp3": 0.0,
-                "reason": (
-                    f"[{hybrid_tag}] Bias {lead_anchor} ({anchor_st['sweep_tag']}) | {smt_lbl} | {kz_lbl} | "
-                    f"Status: {poi_res['poi_label']} ({aligned}/{len(tf_group)} TF)"
-                ),
-            }
+            return _make_wait_response(f"{poi_res['poi_label']} ({aligned}/{len(tf_group)} TF)", aligned_num=aligned)
 
         entry = poi_res["entry"]
         sl = poi_res["sl"]
@@ -1186,6 +1205,13 @@ class InstitutionalSMCAlphaEngine:
             aligned = sum(1 for v in mtf_ladder.values() if v == macro_bias)
             score += int((aligned / max(len(mtf_ladder), 1)) * 18)
 
+        # Penalti skor jika H1 dan H4 berlawanan arah
+        if mtf_ladder:
+            h1_b = mtf_ladder.get("H1", "NEUTRAL")
+            h4_b = mtf_ladder.get("H4", "NEUTRAL")
+            if {h1_b, h4_b} == {"BULLISH", "BEARISH"}:
+                score -= 15
+
         net_liq = float(macro.get("net_liquidity_b", 0.0))
         dfii10 = float(macro.get("dfii10", 0.0))
         if (macro_bias == "BULLISH" and net_liq > 0) or (macro_bias == "BEARISH" and net_liq < 0):
@@ -1255,18 +1281,33 @@ class InstitutionalSMCAlphaEngine:
         if news_blackout:
             errors.append("News Merah USD Aktif (±45m)")
 
+        tf_stats = bundle.get("tf_stats", {})
+        h1_h4_conflict, conflict_tag = self._has_h1_h4_conflict(tf_stats)
+        if h1_h4_conflict:
+            errors.append(f"Struktur H1 & H4 Berlawanan Arah ({conflict_tag})")
+
         setups = bundle.get("setups", {})
         verified_setups = [
-            s for s in setups.values() if isinstance(s, dict) and s.get("poi_verified") and not s.get("invalidated")
+            s
+            for s in setups.values()
+            if isinstance(s, dict)
+            and s.get("poi_verified")
+            and not s.get("invalidated")
+            and s.get("direction") not in ("WAIT", "", None)
         ]
         if not verified_setups:
-            errors.append("Belum Ada POI Struktural Valid / Setup Ter-Invalidasi")
+            errors.append("Belum Ada POI Struktural Valid / Setup Masih WAIT_STRUCTURE")
             return False, errors
 
         intraday = setups.get("INTRADAY (M1-M5-M15-M30-H1-H4)")
         target = (
             intraday
-            if (intraday and intraday.get("poi_verified") and not intraday.get("invalidated"))
+            if (
+                intraday
+                and intraday.get("poi_verified")
+                and not intraday.get("invalidated")
+                and intraday.get("direction") not in ("WAIT", "", None)
+            )
             else verified_setups[0]
         )
 
