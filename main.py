@@ -1008,6 +1008,7 @@ def build_enriched_chat_query(user_text: str) -> str:
             "usd_news_blackout": {"active": blackout, "events": active_ev},
             "latest_breaking_headlines": headlines,
             "latest_scanner_summary": LATEST_CONTEXT_CACHE.get("summary", "")[:4500],
+            "whitehouse_headlines": ExternalIntelHub().fetch_whitehouse_headlines(limit=3) if ExternalIntelHub else [],
             "sop_rules": {
                 "min_score": MIN_CONFLUENCE_SCORE,
                 "max_entries_per_session": MAX_ENTRIES_PER_SESSION,
