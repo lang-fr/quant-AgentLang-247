@@ -708,23 +708,27 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
         intraday_setup = refined_bundle.get("setups", {}).get("INTRADAY (M1-M5-M15-M30-H1-H4)", {})
         final_score = score
         try:
+            _reg_info = hub_res.get("regime_and_guards", {}) if "hub_res" in locals() and isinstance(hub_res, dict) else {}
+            _deribit_info = q_scan.get("deribit", {}) if isinstance(q_scan, dict) else {}
+            _cmc_info = q_scan.get("cmc", {}) if isinstance(q_scan, dict) else {}
+            _bw_info = q_scan.get("blockworks", {}) if isinstance(q_scan, dict) else {}
+
             jury_audit = audit_high_probability_setup(
                 symbol=sym,
+                base_score=score,
                 direction=intraday_setup.get("direction", "BUY"),
-                entry=_parse_first_float(intraday_setup.get("entry"), refined_bundle["live_price"]),
-                sl=_parse_first_float(intraday_setup.get("sl"), refined_bundle["live_price"]),
-                tp2=_parse_first_float(intraday_setup.get("tp2"), refined_bundle["live_price"]),
-                raw_score=score,
-                intel=intel,
-                q_scan=q_scan,
-                dmm=dmm_cached,
-                news_blackout=blackout,
+                regime_info=_reg_info,
+                deribit_info=_deribit_info,
+                cmc_info=_cmc_info,
+                blockworks_info=_bw_info,
+                blackout=bool(blackout),
+                ai_router=ai_router,
             )
             if isinstance(jury_audit, dict):
                 final_score = int(jury_audit.get("final_score", score))
                 if not jury_audit.get("approved", True):
                     passed = False
-                    errors = list(errors) + jury_audit.get("red_flags", [])[:2]
+                    errors = list(errors) + list(jury_audit.get("red_flags", []))[:2]
         except Exception as _ja_err:
             print("Jury audit fallback:", _ja_err)
 
