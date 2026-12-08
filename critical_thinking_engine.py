@@ -45,9 +45,6 @@ class CriticalThinkingEngine:
     # =========================================================================
     # 1. SINKRONISASI SESI WIB TUNGGAL (CANONICAL WIB CLOCK)
     # =========================================================================
-    # =========================================================================
-    # 1. SINKRONISASI SESI WIB TUNGGAL (CANONICAL WIB CLOCK)
-    # =========================================================================
     @staticmethod
     def get_canonical_wib_session(now_wib: Optional[datetime.datetime] = None) -> Dict[str, Any]:
         now = now_wib or datetime.datetime.now(WIB)
