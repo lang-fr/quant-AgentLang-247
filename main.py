@@ -1309,7 +1309,12 @@ def telegram_polling_loop():
                             user_message=enriched_q,
                             feeds=feeds,
                             ai_router=ai_router,
-                            ask_ai_fn=lambda p, s="", d=False: ask_ai_router(p, s, d, verified_context=enriched_q),
+                            ask_ai_fn=lambda p, s="", d=False, **kw: ask_ai_router(
+                                p,
+                                kw.get("system_instruction", s),
+                                kw.get("prefer_deep_reasoning", d),
+                                verified_context=kw.get("verified_context", enriched_q),
+                            ),
                             quant_intel=globals().get("quant_intel"),
                             quant_dmm_engine=globals().get("quant_dmm_engine"),
                             unified_hub=globals().get("unified_hub"),
