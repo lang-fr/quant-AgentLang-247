@@ -24,7 +24,8 @@ WIB = pytz.timezone("Asia/Jakarta")
 class InstitutionalRiskEngine:
     """
     Penjaga Gawang Modal (Chief Risk Officer) untuk Sistem AI Quant 24/7.
-    Mencegat setiap sinyal dari Alpha/AI Engine sebelum dikirim ke Execution Engine.
+    Mengunci SOP: Risk 0.5%-2% per trade, Max Daily Loss 3%, Max 3 entry/sesi (9/hari),
+    1-3 layer entry, 3 TP + Auto-BEP setelah TP1, R:R >= 1:2.5, dan Skor >= 75/100.
     """
 
     def __init__(self, db_path: str = "quant_risk_state.db"):
@@ -37,6 +38,7 @@ class InstitutionalRiskEngine:
         self.max_entries_per_day = int(os.getenv("MAX_ENTRIES_PER_DAY", "9"))
         self.max_layers_per_setup = int(os.getenv("MAX_LAYERS_PER_SETUP", "3"))
         self.min_rr_ratio = float(os.getenv("MIN_RR_RATIO", "2.5"))
+        self.min_confluence_score = int(os.getenv("MIN_SIGNAL_SCORE", "75"))
         self.max_spread_xau = float(os.getenv("MAX_SPREAD_PIPS_XAU", "3.0"))
         self.max_spread_btc = float(os.getenv("MAX_SPREAD_PIPS_BTC", "25.0"))
         self.news_block_window_min = int(os.getenv("NEWS_BLOCK_WINDOW_MIN", "45"))
@@ -44,7 +46,8 @@ class InstitutionalRiskEngine:
 
     def _init_db(self) -> None:
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            conn.execute("PRAGMA journal_mode=WAL;")
             c = conn.cursor()
             c.execute(
                 """
@@ -85,12 +88,13 @@ class InstitutionalRiskEngine:
 
     @staticmethod
     def get_current_session(now_utc: Optional[datetime] = None) -> str:
+        """Sinkron dengan pembagian sesi WIB di QuantUnifiedHub."""
         base_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
         now_wib = base_dt.astimezone(WIB)
         hour = now_wib.hour
-        if 7 <= hour < 13:
+        if 7 <= hour < 14:
             return "ASIA"
-        elif 13 <= hour < 19:
+        elif 14 <= hour < 19:
             return "LONDON"
         elif 19 <= hour or hour < 2:
             return "NEW_YORK"
@@ -99,7 +103,7 @@ class InstitutionalRiskEngine:
     def update_and_check_daily_drawdown(self, current_balance: float) -> Dict:
         today_str = datetime.now(WIB).strftime("%Y-%m-%d")
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             c = conn.cursor()
             c.execute(
                 "SELECT starting_balance, kill_switch_active FROM daily_equity_tracker WHERE date_utc = ?",
@@ -158,7 +162,7 @@ class InstitutionalRiskEngine:
         today_str = now_utc.astimezone(WIB).strftime("%Y-%m-%d")
         session_name = self.get_current_session(now_utc)
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             c = conn.cursor()
             c.execute(
                 """
@@ -262,7 +266,7 @@ class InstitutionalRiskEngine:
         now_utc = datetime.now(timezone.utc)
         now_wib_date = now_utc.astimezone(WIB).strftime("%Y-%m-%d")
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             c = conn.cursor()
             c.execute(
                 """
@@ -315,6 +319,9 @@ class InstitutionalRiskEngine:
         correlation_matrix: Optional[Dict[str, float]] = None,
         horizon_mode: str = "INTRADAY",
         log_to_db: bool = True,
+        tp1_override: Optional[float] = None,
+        tp2_override: Optional[float] = None,
+        allow_dead_zone: bool = False,
     ) -> Dict:
         symbol_clean = symbol.upper().strip()
         dir_clean = direction.upper().strip()
@@ -326,11 +333,17 @@ class InstitutionalRiskEngine:
                 self._log_decision(symbol_clean, dir_clean, False, msg)
             return {"approved": False, "allowed": False, "reason": msg, "reasons": [msg]}
 
+        if confluence_score < self.min_confluence_score:
+            return _reject(
+                f"FILTER SKOR [{horizon_mode}]: Skor konfluensi ({confluence_score}/100) "
+                f"di bawah batas minimum SOP ({self.min_confluence_score}/100)."
+            )
+
         if dir_clean not in ["BUY", "SELL"]:
             return _reject(f"DITOLAK: Arah sinyal tidak valid ({direction}).")
 
         if stop_loss <= 0 or entry_price <= 0 or take_profit_final <= 0:
-            return _reject("DITOLAK: Entry, Hard Stop-Loss, dan Take-Profit wajib > 0 (atau WAIT_STRUCTURE).")
+            return _reject("DITOLAK: Entry, Hard Stop-Loss, dan Take-Profit wajib > 0 (WAIT_STRUCTURE).")
 
         if dir_clean == "BUY" and not (stop_loss < entry_price < take_profit_final):
             return _reject("DITOLAK: Struktur harga BUY tidak valid (wajib SL < Entry < TP).")
@@ -359,6 +372,9 @@ class InstitutionalRiskEngine:
             return _reject(msg)
 
         quota = self.get_quota_usage()
+        if not allow_dead_zone and quota["session_name"] == "DEAD_ZONE":
+            return _reject("FILTER SESI: Pasar di luar Killzone (DEAD_ZONE 02:00-07:00 WIB), entry dikunci.")
+
         if quota["session_remaining"] <= 0:
             return _reject(f"BATAS SESI ({quota['session_name']}): Kuota {self.max_entries_per_session} entry habis.")
 
@@ -384,9 +400,8 @@ class InstitutionalRiskEngine:
         tp_distance = abs(take_profit_final - entry_price)
         rr_ratio = round(tp_distance / sl_distance, 2) if sl_distance > 0 else 0.0
 
-        req_min_rr = self.min_rr_ratio
-        if rr_ratio < req_min_rr:
-            return _reject(f"FILTER R:R [{horizon_mode}]: Risk/Reward ({rr_ratio}) di bawah minimum ({req_min_rr}).")
+        if rr_ratio < self.min_rr_ratio:
+            return _reject(f"FILTER R:R [{horizon_mode}]: Risk/Reward ({rr_ratio}) di bawah minimum ({self.min_rr_ratio}).")
 
         risk_pct = self.calculate_dynamic_risk_pct(
             win_rate=historical_win_rate,
@@ -405,9 +420,27 @@ class InstitutionalRiskEngine:
             lot_per_layer = max(0.01, round(raw_lot, 2))
 
         sign = 1.0 if dir_clean == "BUY" else -1.0
-        tp1 = round(entry_price + sign * (sl_distance * 1.5), 2)
-        tp2 = round(entry_price + sign * (sl_distance * 2.5), 2)
+        default_tp1 = round(entry_price + sign * (sl_distance * 1.5), 2)
+        default_tp2 = round(entry_price + sign * (sl_distance * 2.5), 2)
         tp3 = round(take_profit_final, 2)
+
+        # Gunakan TP1/TP2 struktural dari SMC jika valid searah, jika tidak gunakan rasio R
+        if tp1_override and (
+            (dir_clean == "BUY" and entry_price < tp1_override < tp3)
+            or (dir_clean == "SELL" and tp3 < tp1_override < entry_price)
+        ):
+            tp1 = round(float(tp1_override), 2)
+        else:
+            tp1 = default_tp1
+
+        if tp2_override and (
+            (dir_clean == "BUY" and tp1 < tp2_override < tp3)
+            or (dir_clean == "SELL" and tp3 < tp2_override < tp1)
+        ):
+            tp2 = round(float(tp2_override), 2)
+        else:
+            tp2 = default_tp2
+
         breakeven_sl = round(entry_price + sign * (pip_size * 1.0), 2)
 
         msg = (
