@@ -108,7 +108,7 @@ class FlagshipAIRouter:
             logger.warning(f"Gemini [{model_name}] error: {e}")
         return None, 0
 
-   def _call_gemini_cascade(
+    def _call_gemini_cascade(
         self, prompt: str, system_instruction: str = "", prefer_deep: bool = False
     ) -> Tuple[Optional[str], str]:
         if not self.gemini_api_key:
