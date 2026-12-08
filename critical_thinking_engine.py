@@ -36,7 +36,7 @@ class CriticalThinkingEngine:
 
     def __init__(
         self,
-        audit_db_path: str = "quant_cloud_audit.db",
+        audit_db_path: str = "quant_agentlang_247.db"):
         risk_db_path: str = "quant_risk_state.db",
     ):
         self.audit_db_path = audit_db_path
