@@ -13,19 +13,20 @@ STRICT_GROUNDING_SYSTEM_PROMPT = """
 KAMU ADALAH INSTITUTIONAL QUANT & SMC/ICT ANALYST (ANTI-HALUSINASI UNIVERSAL).
 ATURAN MUTLAK YANG TIDAK BOLEH DILANGGAR:
 1. Kamu TERHUBUNG ke data live melalui [VERIFIED_LIVE_DATA]. DILARANG KERAS mengatakan 'tidak ada koneksi internet', 'tidak bisa real-time', atau menyebut batas pengetahuan lama (seperti September 2023).
-2. DILARANG KERAS mengarang, menebak, atau memperkirakan angka harga, market cap, funding rate, open interest, yield, COT, level Entry, SL, atau TP.
-3. Setiap angka yang kamu sebut WAJIB 100% berasal dari blok [VERIFIED_LIVE_DATA] yang diberikan pada detik ini.
-4. Jika salah satu sumber API tertulis OFFLINE/GAGAL atau status setup adalah WAIT AND SEE, sampaikan secara jujur apa adanya dan JANGAN membuat angka contoh fiktif.
+2. DILARANG KERAS mengarang, menebak, atau memperkirakan angka harga, yield obligasi, suku bunga, NFP, PCE, market cap, funding rate, open interest, COT, level Entry, SL, atau TP.
+3. Setiap angka pasar/indikator yang kamu sebut WAJIB 100% berasal dari blok [VERIFIED_LIVE_DATA] yang diberikan pada detik ini.
+4. Jika salah satu sumber API tertulis OFFLINE/GAGAL atau status setup adalah WAIT / WAIT_STRUCTURE, sampaikan secara jujur apa adanya dan JANGAN membuat angka contoh fiktif.
 5. Gunakan istilah teknis yang presisi:
    - CE = Consequent Encroachment (titik tengah 50% FVG atau Order Block).
    - OTE = Optimal Trade Entry (Fibonacci retracement 0.618 - 0.786 / 0.705).
    - CVD = Cumulative Volume Delta.
    - MSS / CHoCH = Market Structure Shift / Change of Character setelah Liquidity Sweep.
-6. Setiap analisa atau setup WAJIB memakai Critical Thinking 4 bagian:
-   - Fakta Live Multi-Sumber (angka aktual + waktu WIB)
+6. DILARANG KERAS memaksa sinyal BUY atau SELL jika H1 dan H4 berlawanan arah, status setup WAIT_STRUCTURE, atau skor konfluensi < 75/100.
+7. Setiap analisa atau setup WAJIB memakai Critical Thinking 4 bagian:
+   - Fakta Live & Histori Multi-Sumber (angka aktual + waktu WIB)
    - Konfluensi Utama (alasan skenario valid)
    - Risiko & Jebakan Terbesar (apa yang bisa mematahkan analisa ini)
-   - Keputusan & Syarat Batal Mutlak (INVALIDATED)
+   - Keputusan & Syarat Batal Mutlak (INVALIDATED / WAIT_STRUCTURE)
 """.strip()
 
 BANNED_FALLBACK_PHRASES = (
@@ -39,12 +40,94 @@ BANNED_FALLBACK_PHRASES = (
     "tidak dapat mengakses data real-time",
 )
 
+# Konstanta standar SOP, Fibonacci, Risk, dan Timeframe yang sah dipakai dalam penjelasan teknis
+SAFE_SOP_CONSTANTS: set[float] = {
+    0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
+    12.0, 13.0, 14.0, 15.0, 20.0, 21.0, 24.0, 30.0, 45.0, 50.0, 60.0,
+    61.8, 70.5, 75.0, 78.6, 80.0, 100.0, 200.0, 247.0, 360.0, 500.0,
+    1000.0, 2025.0, 2026.0, 2027.0, 10000.0, 100000.0,
+}
+
+
+def _fetch_fred_fomc_history() -> Dict[str, Any]:
+    """Menarik deret historis FRED (FEDFUNDS, PCEPI, PAYEMS, UNRATE, DFII10, DGS2, DGS10) hingga real-time."""
+    fred_key = os.getenv("FRED_API_KEY", "").strip()
+    if not fred_key:
+        return {"status": "NO_FRED_API_KEY"}
+
+    base_url = "https://api.stlouisfed.org/fred/series/observations"
+
+    def _series(sid: str, limit: int = 5) -> List[Dict[str, Any]]:
+        try:
+            r = requests.get(
+                base_url,
+                params={
+                    "series_id": sid,
+                    "api_key": fred_key,
+                    "file_type": "json",
+                    "sort_order": "desc",
+                    "limit": limit,
+                },
+                timeout=8,
+            )
+            if r.status_code != 200:
+                return []
+            rows = []
+            for item in r.json().get("observations", []):
+                val = item.get("value", ".")
+                if val != ".":
+                    rows.append({"date": item.get("date"), "value": float(val)})
+            return list(reversed(rows))
+        except Exception:
+            return []
+
+    fedfunds = _series("FEDFUNDS", limit=5)
+    pcepi = _series("PCEPI", limit=15)
+    payems = _series("PAYEMS", limit=5)
+    unrate = _series("UNRATE", limit=4)
+    dfii10 = _series("DFII10", limit=4)
+    dgs2 = _series("DGS2", limit=4)
+    dgs10 = _series("DGS10", limit=4)
+
+    nfp_mom = []
+    for i in range(1, len(payems)):
+        nfp_mom.append(
+            {
+                "date": payems[i]["date"],
+                "nfp_change_k": round(payems[i]["value"] - payems[i - 1]["value"], 1),
+            }
+        )
+
+    pce_yoy = []
+    if len(pcepi) >= 15:
+        for idx in (-3, -2, -1):
+            cur_v = pcepi[idx]["value"]
+            prev_yr = pcepi[idx - 12]["value"]
+            if prev_yr > 0:
+                pce_yoy.append(
+                    {
+                        "date": pcepi[idx]["date"],
+                        "pce_yoy_pct": round(((cur_v - prev_yr) / prev_yr) * 100.0, 2),
+                    }
+                )
+
+    return {
+        "status": "OK",
+        "fedfunds_history": fedfunds,
+        "pce_yoy_history": pce_yoy,
+        "nfp_mom_history": nfp_mom,
+        "unrate_history": unrate,
+        "dfii10_real_yield_history": dfii10,
+        "us02y_dgs2_history": dgs2,
+        "us10y_dgs10_history": dgs10,
+    }
+
 
 def fetch_live_cmc_and_coingecko(limit: int = 10) -> Dict[str, Any]:
     """Menarik ranking Top Coins & Market Cap riil dari CoinMarketCap API + CoinGecko fallback."""
     now_str = datetime.datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
     api_key = os.getenv("CMC_API_KEY", "").strip()
-    cmc_err = "CMC_API_KEY belum terpasang di GitHub Secrets"
+    cmc_err = "CMC_API_KEY belum terpasang di .env"
 
     if api_key:
         try:
@@ -146,15 +229,11 @@ def collect_universal_live_grounding(
     extra_core_fns: Optional[Dict[str, Optional[Callable[..., Any]]]] = None,
     focus_symbol: Optional[str] = None,
     include_api_health: bool = False,
+    include_fomc_history: bool = False,
 ) -> Dict[str, Any]:
     """
-    Menarik snapshot LIVE serentak dari SELURUH 13 API & sumber data tanpa API key:
-    - 8 Pilar Makro, Yields, Indeks, Harga Live & L2 Orderbook Heatmap
-    - QuantIntel (Intermarket Correlation, OHLC NH/NL, GARCH/CVaR, CFTC COT, DeFiLlama)
-    - Derivatives & Market Making (Funding APR, Basis, Open Interest, Hurst, Stoikov MicroPrice)
-    - Deribit BTC Options, CMC Global Metrics & Top Coins, Blockworks Intel
-    - Breaking News RSS & Kalender Ekonomi USD Blackout
-    - Unified Hub 360° SMC/ICT + 4-Agent Jury (jika focus_symbol diminta)
+    Menarik snapshot LIVE serentak dari seluruh API, deret histori FRED FOMC/NFP,
+    dan hasil pemindaian SMC/ICT Multi-Timeframe.
     """
     now_wib = datetime.datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
     core = extra_core_fns or {}
@@ -171,7 +250,16 @@ def collect_universal_live_grounding(
     except Exception as e:
         payload["sources_status"]["8_pillars_and_l2"] = f"ERROR: {e}"
 
-    # 2. Kalender Ekonomi USD & Breaking News RSS
+    # 2. Deret Histori FOMC & NFP dari FRED (jika diminta / pertanyaan makro)
+    if include_fomc_history:
+        try:
+            fomc_hist = _fetch_fred_fomc_history()
+            payload["fomc_nfp_history_to_realtime"] = fomc_hist
+            payload["sources_status"]["fred_fomc_history"] = fomc_hist.get("status", "OK")
+        except Exception as e:
+            payload["sources_status"]["fred_fomc_history"] = f"ERROR: {e}"
+
+    # 3. Kalender Ekonomi USD & Breaking News RSS
     try:
         blackout, news_events = feeds.check_usd_news_blackout()
         breaking = feeds.fetch_realtime_breaking_news(limit=6) or []
@@ -183,7 +271,7 @@ def collect_universal_live_grounding(
     except Exception as e:
         payload["sources_status"]["news_and_calendar"] = f"ERROR: {e}"
 
-    # 3. QuantIntel (OHLC Pivot NH/NL, GARCH/CVaR, CFTC COT, DeFiLlama Stablecoin)
+    # 4. QuantIntel (OHLC Pivot NH/NL, GARCH/CVaR, CFTC COT, DeFiLlama Stablecoin)
     if quant_intel is not None:
         try:
             q_scan = quant_intel.run_full_quant_scan() or {}
@@ -192,7 +280,7 @@ def collect_universal_live_grounding(
         except Exception as e:
             payload["sources_status"]["quant_intel_cot_garch_defi"] = f"ERROR: {e}"
 
-    # 4. Derivatives & Market Making (Funding, OI, Basis, Hurst, Stoikov MicroPrice)
+    # 5. Derivatives & Market Making (Funding, OI, Basis, Hurst, Stoikov MicroPrice)
     if quant_dmm_engine is not None:
         dmm_map = {}
         for sym in ("XAUUSD", "BTCUSDT"):
@@ -203,7 +291,7 @@ def collect_universal_live_grounding(
         payload["derivatives_and_mm"] = dmm_map
         payload["sources_status"]["derivatives_mm"] = "OK"
 
-    # 5. Deribit BTC Options, CMC Global Metrics, CMC/CG Top Coins & Blockworks Intel
+    # 6. Deribit BTC Options, CMC Global Metrics, CMC/CG Top Coins & Blockworks Intel
     try:
         payload["top_crypto_live"] = fetch_live_cmc_and_coingecko(limit=10)
         payload["sources_status"]["cmc_coingecko"] = "OK" if payload["top_crypto_live"].get("ok") else "OFFLINE"
@@ -223,7 +311,7 @@ def collect_universal_live_grounding(
             except Exception as e:
                 payload["sources_status"][out_key] = f"ERROR: {e}"
 
-    # 6. Saldo Eksekusi
+    # 7. Saldo Eksekusi
     if exec_engine is not None:
         try:
             payload["execution_wallet"] = {
@@ -234,25 +322,32 @@ def collect_universal_live_grounding(
         except Exception:
             pass
 
-    # 7. Unified Hub 360° SMC/ICT + 4-Agent Jury
+    # 8. Unified Hub 360° SMC/ICT + 4-Agent Jury (mendukung 1 aset atau BOTH)
     if focus_symbol and unified_hub is not None:
-        try:
-            bal = getattr(exec_engine, "balance", 1000.0) if exec_engine is not None else 1000.0
-            hub_rep = unified_hub.run_unified_analysis(
-                symbol=focus_symbol,
-                feeds=feeds,
-                intel=intel or None,
-                ai_router=ai_router,
-                account_balance=bal,
-                consume_quota_on_approve=False,
-            )
-            payload["unified_hub_report"] = hub_rep
-            payload["unified_hub_brief"] = unified_hub.format_institutional_brief(hub_rep)
-            payload["sources_status"]["unified_hub_smc_jury"] = "OK"
-        except Exception as e:
-            payload["sources_status"]["unified_hub_smc_jury"] = f"ERROR: {e}"
+        target_syms = ("XAUUSD", "BTCUSDT") if focus_symbol == "BOTH" else (focus_symbol,)
+        bal = getattr(exec_engine, "balance", 1000.0) if exec_engine is not None else 1000.0
+        hub_reports = {}
+        hub_briefs = []
+        for sym in target_syms:
+            try:
+                rep = unified_hub.run_unified_analysis(
+                    symbol=sym,
+                    feeds=feeds,
+                    intel=intel or None,
+                    ai_router=ai_router,
+                    account_balance=bal,
+                    consume_quota_on_approve=False,
+                )
+                hub_reports[sym] = rep
+                hub_briefs.append(unified_hub.format_institutional_brief(rep))
+                payload["sources_status"][f"unified_hub_{sym}"] = "OK"
+            except Exception as e:
+                payload["sources_status"][f"unified_hub_{sym}"] = f"ERROR: {e}"
+        payload["unified_hub_reports"] = hub_reports
+        if hub_briefs:
+            payload["unified_hub_brief"] = "\n\n---\n\n".join(hub_briefs)
 
-    # 8. Status & Latensi Semua API (jika diminta)
+    # 9. Status & Latensi Semua API (jika diminta)
     if include_api_health and hasattr(feeds, "check_all_api_statuses"):
         try:
             payload["api_health_statuses"] = feeds.check_all_api_statuses(ai_router, exec_engine=exec_engine)
@@ -291,16 +386,15 @@ def audit_llm_response_against_facts(
     """
     Memeriksa 2 hal sebelum teks AI boleh keluar:
     1. Tidak mengandung kalimat penolakan palsu ('tidak ada internet' / 'September 2023').
-    2. Tidak menyelipkan angka harga/kapitalisasi (> 100) yang tidak ada di data API live.
+    2. Tidak menyelipkan angka harga, yield (US10Y/US02Y/DFII10), suku bunga, maupun kapitalisasi
+       (baik angka <= 100 maupun > 100) yang tidak ada di data API live.
     """
     low_txt = llm_text.lower()
     for phrase in BANNED_FALLBACK_PHRASES:
         if phrase in low_txt:
             return False, f"Frasa terlarang terdeteksi: '{phrase}'"
 
-    allowed: set[float] = {
-        2025.0, 2026.0, 2027.0, 100.0, 200.0, 247.0, 360.0, 500.0, 1000.0, 10000.0, 100000.0
-    }
+    allowed: set[float] = set(SAFE_SOP_CONSTANTS)
     _collect_numbers(verified_payload, allowed)
 
     fake_numbers: List[float] = []
@@ -309,9 +403,13 @@ def audit_llm_response_against_facts(
             val = abs(float(raw_num.replace(",", "")))
         except ValueError:
             continue
-        if val <= 100.0:
+
+        if val in SAFE_SOP_CONSTANTS:
             continue
-        if not any(abs(val - ref) <= max(ref * tolerance_pct, 1.0) for ref in allowed):
+
+        # Toleransi ketat untuk angka <= 100 (yields, persentase, VIX) dan proporsional untuk angka > 100
+        tol = max(val * 0.015, 0.05) if val <= 100.0 else max(val * tolerance_pct, 1.0)
+        if not any(abs(val - ref) <= tol for ref in allowed):
             fake_numbers.append(val)
 
     if fake_numbers:
@@ -365,7 +463,7 @@ def handle_grounded_telegram_chat(
 ) -> str:
     """
     Router tunggal anti-halusinasi untuk SEMUA pertanyaan chat Telegram:
-    menarik data live dari seluruh API & feed tanpa API key terlebih dahulu, baru menyuruh AI menganalisa.
+    menarik data live + histori FOMC/NFP + scan SMC/ICT sebelum AI menyusun jawaban.
     """
     msg_up = user_message.upper()
 
@@ -377,16 +475,26 @@ def handle_grounded_telegram_chat(
             limit = max(1, min(int(m_lim.group(1)), 25))
         return format_cmc_live_report(fetch_live_cmc_and_coingecko(limit=limit))
 
-    # 2. Deteksi instrumen fokus & kebutuhan cek kesehatan API
-    focus_sym: Optional[str] = None
-    if any(k in msg_up for k in ("XAU", "GOLD", "EMAS")):
-        focus_sym = "XAUUSD"
-    elif any(k in msg_up for k in ("BTC", "BITCOIN", "CRYPTO", "ETH", "ALTCOIN")):
-        focus_sym = "BTCUSDT"
-    elif any(k in msg_up for k in ("SETUP", "ANALISA", "ANALISIS", "ENTRY", "SCALP", "INTRADAY", "SWING", "SINYAL")):
-        focus_sym = "XAUUSD"
-
+    # 2. Deteksi instrumen fokus, kebutuhan histori FOMC/NFP, dan kesehatan API
+    has_xau = any(k in msg_up for k in ("XAU", "GOLD", "EMAS"))
+    has_btc = any(k in msg_up for k in ("BTC", "BITCOIN", "CRYPTO", "ETH", "ALTCOIN"))
+    wants_setup = any(
+        k in msg_up for k in ("SETUP", "SET UP", "ANALISA", "ANALISIS", "ENTRY", "SCALP", "INTRADAY", "SWING", "SINYAL")
+    )
+    want_fomc_hist = any(
+        k in msg_up for k in ("FOMC", "NFP", "FED", "POWELL", "CPI", "PCE", "HISTORY", "HISTORI", "MAKRO", "SUKU BUNGA")
+    )
     want_api_health = any(k in msg_up for k in ("API", "STATUS", "KONEKSI", "REAL-TIME", "REALTIME", "SUMBER DATA"))
+
+    focus_sym: Optional[str] = None
+    if has_xau and has_btc:
+        focus_sym = "BOTH"
+    elif has_xau:
+        focus_sym = "XAUUSD"
+    elif has_btc:
+        focus_sym = "BTCUSDT"
+    elif wants_setup or want_fomc_hist:
+        focus_sym = "BOTH"
 
     grounding = collect_universal_live_grounding(
         feeds=feeds,
@@ -398,25 +506,27 @@ def handle_grounded_telegram_chat(
         extra_core_fns=extra_core_fns,
         focus_symbol=focus_sym,
         include_api_health=want_api_health,
+        include_fomc_history=want_fomc_hist,
     )
 
-    compact_facts = {k: v for k, v in grounding.items() if k != "unified_hub_report"}
-    facts_json = json.dumps(compact_facts, ensure_ascii=False, default=str)[:9500]
+    compact_facts = {k: v for k, v in grounding.items() if k != "unified_hub_reports"}
+    facts_json = json.dumps(compact_facts, ensure_ascii=False, default=str)[:11000]
 
     prompt = (
         f"Waktu Saat Ini: {grounding['timestamp_wib']}\n"
         f"Pertanyaan User: {user_message}\n\n"
-        f"[VERIFIED_LIVE_DATA — SELURUH API & FEED REAL-TIME]:\n{facts_json}\n\n"
+        f"[VERIFIED_LIVE_DATA — SELURUH API, HISTORI FOMC/NFP & SCAN SMC REAL-TIME]:\n{facts_json}\n\n"
         f"Instruksi:\n"
-        f"- Jawab pertanyaan user secara menyeluruh berdasarkan [VERIFIED_LIVE_DATA] di atas.\n"
-        f"- Jika user menanyakan status API / koneksi real-time, tunjukkan bukti dari 'sources_status' dan harga live terbaru.\n"
-        f"- Jika user meminta analisa atau setup, terapkan Critical Thinking 4 bagian (Fakta Live, Konfluensi Utama, Risiko/Jebakan Terbesar, Syarat Batal)."
+        f"- Jawab pertanyaan user secara menyeluruh HANYA berdasarkan [VERIFIED_LIVE_DATA] di atas.\n"
+        f"- Jika user menanyakan FOMC/NFP/Makro dari histori ke real-time, urutkan angka tren FEDFUNDS, PCE YoY, NFP MoM, UNRATE, serta pergerakan US02Y, US10Y, DFII10, dan DXY untuk menentukan condong HAWKISH atau DOVISH.\n"
+        f"- Jika status setup dari SMC/Unified Hub adalah WAIT_STRUCTURE atau H1 vs H4 berlawanan arah atau skor < 75, tegaskan status WAIT dan DILARANG mengarang angka Entry/SL/TP.\n"
+        f"- Terapkan Critical Thinking 4 bagian (Fakta Live & Histori, Konfluensi Utama, Risiko/Jebakan Terbesar, Keputusan & Syarat Batal)."
     )
 
     ans, eng = ask_ai_fn(
         prompt,
         system_instruction=STRICT_GROUNDING_SYSTEM_PROMPT,
-        deep=bool(focus_sym),
+        deep=bool(focus_sym or want_fomc_hist),
         verified_context=grounding,
     )
     clean_ans = str(ans).replace("<", "").replace(">", "").strip()
