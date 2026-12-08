@@ -1,8 +1,6 @@
 import os
-import time
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Tuple, List
+from typing import Dict, Tuple
 import requests
 import feedparser
 from dotenv import load_dotenv
@@ -12,6 +10,11 @@ try:
     from mcp.client.streamable_http import streamable_http_client as mcp_http_client
 except ImportError:
     from mcp.client.streamable_http import streamablehttp_client as mcp_http_client
+
+try:
+    import httpx
+except ImportError:
+    httpx = None
 
 load_dotenv()
 
@@ -23,12 +26,24 @@ TOKENTERMINAL_API_KEY = os.getenv("TOKENTERMINAL_API_KEY", "").strip()
 
 
 class ExternalIntelHub:
-    """Penghubung MCP Server (World Monitor, Binance, Blockworks) & RSS Institusional."""
+    """Penghubung MCP Server & RSS Institusional untuk AI Agent Trading."""
 
-    async def _async_probe_mcp(self, url: str, headers: Dict[str, str] | None = None) -> Tuple[bool, str]:
+    async def _open_stream(self, url: str, headers: Dict[str, str] | None = None):
+        if headers and httpx is not None:
+            async with httpx.AsyncClient(headers=headers, timeout=12.0) as http_client:
+                try:
+                    async with mcp_http_client(url, http_client=http_client) as streams:
+                        yield streams
+                        return
+                except TypeError:
+                    pass
+        async with mcp_http_client(url) as streams:
+            yield streams
+
+    async def _probe_mcp_endpoint(self, url: str, headers: Dict[str, str] | None = None) -> Tuple[bool, str]:
         try:
             async with asyncio.timeout(12):
-                async with mcp_http_client(url, headers=headers or {}) as streams:
+                async for streams in self._open_stream(url, headers=headers):
                     read_stream, write_stream = streams[0], streams[1]
                     async with ClientSession(read_stream, write_stream) as session:
                         await session.initialize()
@@ -36,28 +51,17 @@ class ExternalIntelHub:
                         tool_count = len(getattr(tools_res, "tools", []))
                         return True, f"Aktif ({tool_count} MCP tools siap)"
         except Exception as e:
-            return False, f"Gagal MCP: {str(e)[:95]}"
-
-    def _probe_mcp_sync(self, url: str, headers: Dict[str, str] | None = None) -> Tuple[bool, str]:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            fut = pool.submit(lambda: asyncio.run(self._async_probe_mcp(url, headers=headers)))
-            try:
-                return fut.result(timeout=14)
-            except Exception as e:
-                return False, f"Timeout MCP: {str(e)[:80]}"
-
-    def fetch_whitehouse_headlines(self, limit: int = 4) -> List[str]:
-        try:
-            feed = feedparser.parse("https://www.whitehouse.gov/news/feed/")
-            return [entry.title for entry in getattr(feed, "entries", [])[:limit] if hasattr(entry, "title")]
-        except Exception:
-            return []
+            return False, f"Gagal MCP: {str(e)[:90]}"
 
     def check_whitehouse_rss(self) -> Tuple[bool, str]:
-        headlines = self.fetch_whitehouse_headlines(limit=3)
-        if headlines:
-            return True, f"Aktif ({len(headlines)} rilis resmi terbaru)"
-        return False, "Feed kosong / timeout"
+        try:
+            feed = feedparser.parse("https://www.whitehouse.gov/news/feed/")
+            count = len(getattr(feed, "entries", []))
+            if count > 0:
+                return True, f"Aktif ({count} rilis resmi terbaru)"
+            return False, "Feed kosong"
+        except Exception as e:
+            return False, f"Error RSS: {str(e)[:70]}"
 
     def check_tokenterminal(self) -> Tuple[bool, str]:
         if not TOKENTERMINAL_API_KEY:
@@ -72,26 +76,29 @@ class ExternalIntelHub:
                 return True, "Aktif (On-Chain KPI & Revenue)"
             return False, f"HTTP {r.status_code}"
         except Exception as e:
-            return False, f"Error: {str(e)[:75]}"
+            return False, f"Error: {str(e)[:70]}"
 
-    def check_all_external_status(self) -> Dict[str, Tuple[bool, str, int]]:
-        bw_headers = {"Authorization": f"Bearer {BLOCKWORKS_API_KEY}"} if BLOCKWORKS_API_KEY else {}
-        checks = [
-            ("World Monitor Geopolitics MCP", lambda: self._probe_mcp_sync(WORLDMONITOR_MCP_URL)),
-            ("Binance Agentic MCP", lambda: self._probe_mcp_sync(BINANCE_MCP_URL)),
-            (
-                "Blockworks Institutional MCP",
-                (lambda: self._probe_mcp_sync(BLOCKWORKS_MCP_URL, headers=bw_headers))
-                if BLOCKWORKS_API_KEY
-                else (lambda: (False, "BLOCKWORKS_API_KEY belum diisi di .env")),
-            ),
-            ("Token Terminal On-Chain API", self.check_tokenterminal),
-            ("White House Official RSS", self.check_whitehouse_rss),
-        ]
-        results: Dict[str, Tuple[bool, str, int]] = {}
-        for label, fn in checks:
-            t0 = time.time()
-            ok, msg = fn()
-            ms = int((time.time() - t0) * 1000)
-            results[label] = (ok, msg, ms)
+    def check_all_external_status(self) -> Dict[str, Tuple[bool, str]]:
+        async def _run_all():
+            bw_headers = {"Authorization": f"Bearer {BLOCKWORKS_API_KEY}"} if BLOCKWORKS_API_KEY else None
+            wm_task = self._probe_mcp_endpoint(WORLDMONITOR_MCP_URL)
+            bn_task = self._probe_mcp_endpoint(BINANCE_MCP_URL)
+            bw_task = self._probe_mcp_endpoint(BLOCKWORKS_MCP_URL, headers=bw_headers)
+            wm_res, bn_res, bw_res = await asyncio.gather(wm_task, bn_task, bw_task)
+            return {
+                "World Monitor MCP": wm_res,
+                "Binance Agentic MCP": bn_res,
+                "Blockworks MCP/API": bw_res,
+            }
+
+        results = asyncio.run(_run_all())
+        results["Token Terminal API"] = self.check_tokenterminal()
+        results["White House RSS"] = self.check_whitehouse_rss()
         return results
+
+
+if __name__ == "__main__":
+    hub = ExternalIntelHub()
+    for name, (ok, msg) in hub.check_all_external_status().items():
+        icon = "✅" if ok else "⚠️"
+        print(f"{icon} {name}: {msg}")
