@@ -71,7 +71,7 @@ AUTO_SCAN_INTERVAL_SEC = int(os.getenv("AUTO_SCAN_INTERVAL_SEC", "1800"))  # Sca
 NEWS_POLL_INTERVAL_SEC = int(os.getenv("NEWS_POLL_INTERVAL_SEC", "60"))
 MIN_CONFLUENCE_SCORE = int(os.getenv("MIN_CONFLUENCE_SCORE", "75"))
 MAX_ENTRIES_PER_SESSION = int(os.getenv("MAX_ENTRIES_PER_SESSION", "3"))
-MAX_DAILY_DRAWDOWN_PCT = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "5.0"))
+MAX_DAILY_DRAWDOWN_PCT = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "3.0"))
 AUTO_EXECUTE_ENABLED = os.getenv("AUTO_EXECUTE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 DB_PATH = "quant_agentlang_247.db"
 WIB = pytz.timezone("Asia/Jakarta")
@@ -431,7 +431,7 @@ def sanitize_and_enrich_setup_with_risk_engine(
 
     rr_numeric = round(abs(tp2_raw - entry_ref) / max(sl_dist, 1e-6), 2) if tp2_raw > 0 else 0.0
     st["rr_numeric"] = rr_numeric
-    st["valid_setup"] = rr_numeric >= 2.2
+    st["valid_setup"] = rr_numeric >= 2.5
 
     risk_usd = round(exec_engine.balance * (exec_engine.risk_pct / 100.0) * size_multiplier, 2)
     contract_size = 100.0 if symbol == "XAUUSD" else 1.0
@@ -1004,7 +1004,7 @@ def build_enriched_chat_query(user_text: str) -> str:
             "fomc_nfp_history_to_realtime": fomc_hist,
             "usd_news_blackout": {"active": blackout, "events": active_ev},
             "latest_breaking_headlines": headlines,
-            "latest_scanner_summary": LATEST_CONTEXT_CACHE.get("summary", "")[:1200],
+            "latest_scanner_summary": LATEST_CONTEXT_CACHE.get("summary", "")[:4500],
             "sop_rules": {
                 "min_score": MIN_CONFLUENCE_SCORE,
                 "max_entries_per_session": MAX_ENTRIES_PER_SESSION,
