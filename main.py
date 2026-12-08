@@ -35,6 +35,8 @@ from anti_hallucination_guard import (
     audit_llm_response_against_facts,
     handle_grounded_telegram_chat,
 )
+from critical_thinking_engine import CriticalThinkingEngine
+
 try:
     from external_intel_hub import ExternalIntelHub
 except Exception:
@@ -90,6 +92,7 @@ alpha_engine = InstitutionalSMCAlphaEngine()
 exec_engine = InstitutionalExecutionEngine()
 quant_intel = QuantIntelEngine() if QuantIntelEngine is not None else None
 outcome_verifier = OutcomeVerifierEngine(db_path=DB_PATH) if OutcomeVerifierEngine is not None else None
+ct_engine = CriticalThinkingEngine(audit_db_path=DB_PATH)
 
 LATEST_CONTEXT_CACHE = {"updated": "Belum ada scan", "summary": "Belum ada data pasar tersimpan."}
 SPEECH_WATCH_STATE = {"active": False, "url": "", "last_tail": ""}
