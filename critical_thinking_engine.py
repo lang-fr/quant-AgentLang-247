@@ -52,10 +52,10 @@ class CriticalThinkingEngine:
         mn = now.minute
         wd = now.weekday()
 
-        if 7 <= hr < 14:
+        if 7 <= hr < 13:
             session = "ASIA_ACCUMULATION"
             is_prime = False
-        elif 14 <= hr < 18:
+        elif 13 <= hr < 18:
             session = "LONDON_KILLZONE"
             is_prime = True
         elif hr == 18:
