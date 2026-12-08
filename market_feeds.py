@@ -292,14 +292,27 @@ class InstitutionalMarketFeeds:
 
         dxy_q = self._fetch_yf_quote("DX-Y.NYB")
         us10y_q = self._fetch_yf_quote("^TNX")
+        if us10y_q["price"] > 20.0:
+            us10y_q["price"] = round(us10y_q["price"] / 10.0, 3)
         us02y_q = self._fetch_yf_quote("^IRX")
         if dgs2 > 0:
-            us02y_q["price"] = round(dgs2, 2)
+            us02y_q["price"] = round(dgs2, 3)
+        usdjpy_q = self._fetch_yf_quote("JPY=X")
         vix_q = self._fetch_yf_quote("^VIX")
         sp500_q = self._fetch_yf_quote("^GSPC")
         nasdaq_q = self._fetch_yf_quote("^IXIC")
         usoil_q = self._fetch_yf_quote("CL=F")
         xagusd = self._fetch_yf_last("SI=F")
+
+        cb_premium_pct = 0.0
+        try:
+            r_cb = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/ticker", timeout=5)
+            if r_cb.status_code == 200 and btc_meta["price"] > 0:
+                cb_px = float(r_cb.json().get("price", 0.0))
+                if cb_px > 0:
+                    cb_premium_pct = round(((cb_px - btc_meta["price"]) / btc_meta["price"]) * 100.0, 4)
+        except Exception:
+            pass
 
         cmc_dom = self.get_cmc_global_dominance()
 
