@@ -16,7 +16,6 @@ from critical_thinking_engine import CriticalThinkingEngine
 from quant_v28_core import (
     TRADING_SKILLS,
     init_audit_db,
-    check_and_consume_session_quota,
     record_trade_journal,
     calculate_regime_and_guards,
     fetch_deribit_options_btc,
@@ -28,6 +27,7 @@ from quant_v28_core import (
 load_dotenv()
 logger = logging.getLogger("QuantUnifiedHub")
 WIB = pytz.timezone("Asia/Jakarta")
+MIN_SIGNAL_SCORE = int(os.getenv("MIN_SIGNAL_SCORE", "75"))
 
 
 class StandaloneLivePriceAdapter:
@@ -38,12 +38,16 @@ class StandaloneLivePriceAdapter:
         if "BTC" in sym:
             for url, parser in [
                 (
-                    "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT",
-                    lambda d: (float(d["data"][0]["last"]), "OKX Live Spot"),
+                    "https://fapi.binance.com/fapi/v1/ticker/price?symbol=BTCUSDT",
+                    lambda d: (float(d["price"]), "Binance Mainnet Futures"),
                 ),
                 (
                     "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
-                    lambda d: (float(d["price"]), "Binance Live Spot"),
+                    lambda d: (float(d["price"]), "Binance Mainnet Spot"),
+                ),
+                (
+                    "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT",
+                    lambda d: (float(d["data"][0]["last"]), "OKX Live Spot"),
                 ),
             ]:
                 try:
@@ -51,10 +55,30 @@ class StandaloneLivePriceAdapter:
                     if r.status_code == 200:
                         px, src = parser(r.json())
                         if px > 0:
-                            return {"price": px, "source": src}
+                            return {"price": round(px, 2), "source": src}
                 except Exception:
                     continue
         else:
+            # Prioritas 1: TwelveData Spot XAU/USD (Real-Time tanpa delay 15 menit)
+            td_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
+            if td_key:
+                try:
+                    r_td = requests.get(
+                        "https://api.twelvedata.com/price",
+                        params={"symbol": "XAU/USD", "apikey": td_key},
+                        timeout=6,
+                    )
+                    if r_td.status_code == 200:
+                        data_td = r_td.json()
+                        if "price" in data_td and float(data_td["price"]) > 0:
+                            return {
+                                "price": round(float(data_td["price"]), 2),
+                                "source": "TwelveData XAU/USD Spot",
+                            }
+                except Exception:
+                    pass
+
+            # Fallback: Yahoo Finance jika TwelveData limit/kosong
             try:
                 import yfinance as yf
 
@@ -63,7 +87,7 @@ class StandaloneLivePriceAdapter:
                     if hist is not None and not hist.empty:
                         px = float(hist["Close"].iloc[-1])
                         if px > 0:
-                            return {"price": round(px, 2), "source": f"Yahoo {tkr}"}
+                            return {"price": round(px, 2), "source": f"Yahoo {tkr} (Fallback)"}
             except Exception:
                 pass
         return {"price": 0.0, "source": "Offline"}
@@ -76,7 +100,7 @@ class QuantUnifiedHub:
       1. Hybrid Alpha (SMC/ICT + Orderflow + MCP Pullback + Volume Breakout + RBS/SBR + OHLC)
       2. Quant Statistik & Market Making (Hurst, Z-Score, GARCH, CVaR, Stoikov Micro-Price, OBI)
       3. Makro, On-Chain, CFTC COT, Deribit Options, DeFiLlama, Blockworks & CMC
-      4. Dewan Juri 4-Agen + Adversarial Critical Thinking + Chief Risk Officer
+      4. Dewan Juri 4-Agen + Adversarial Critical Thinking + Chief Risk Officer (Silent Gate >= 75)
     """
 
     HORIZON_KEYS = [
@@ -226,7 +250,6 @@ class QuantUnifiedHub:
                 base_spread += 2.0
             return round(base_spread, 2)
 
-        # BTCUSDT: konversi spread_bps atau estimasi dinamis per sesi & news
         base_btc = max(6.0, mm_spread if mm_spread > 0 else 10.0)
         if wib_session == "DEAD_ZONE_ROLLOVER":
             base_btc *= 1.6
@@ -384,6 +407,8 @@ class QuantUnifiedHub:
                 z_score_h1=float(regime_info.get("z_score_h1", 0.0)),
                 horizon_mode=h_mode,
                 log_to_db=False,
+                tp1_override=float(h_setup.get("tp1", 0.0)) or None,
+                tp2_override=float(h_setup.get("tp2", 0.0)) or None,
             )
 
         primary_mode = str(primary_setup.get("horizon_mode", "INTRADAY"))
@@ -398,8 +423,10 @@ class QuantUnifiedHub:
         )
         playbook_detail = TRADING_SKILLS.get(playbook_name, {})
 
+        # Kunci satu pintu: Skor akhir wajib >= MIN_SIGNAL_SCORE (75) dan seluruh gate lolos
         all_checks_passed = (
-            smc_ok
+            calibrated_score >= MIN_SIGNAL_SCORE
+            and smc_ok
             and bool(primary_setup.get("poi_verified", False))
             and not bool(primary_setup.get("invalidated", False))
             and bool(jury_audit.get("approved_high_prob", False))
@@ -409,7 +436,6 @@ class QuantUnifiedHub:
         )
 
         if all_checks_passed and consume_quota_on_approve:
-            check_and_consume_session_quota(consume=True)
             logged_verdict = self.risk_engine.evaluate_trade_signal(
                 symbol=sym_norm,
                 direction=clean_dir,
@@ -426,6 +452,8 @@ class QuantUnifiedHub:
                 z_score_h1=float(regime_info.get("z_score_h1", 0.0)),
                 horizon_mode=primary_mode,
                 log_to_db=True,
+                tp1_override=float(primary_setup.get("tp1", 0.0)) or None,
+                tp2_override=float(primary_setup.get("tp2", 0.0)) or None,
             )
             if logged_verdict.get("approved"):
                 risk_verdict = logged_verdict
@@ -439,6 +467,8 @@ class QuantUnifiedHub:
                 score=calibrated_score,
                 notes=f"Auto-approved [{primary_mode}] + SniperGuard | {additive_guard['wib_session']}",
             )
+
+        quota_snapshot = self.risk_engine.get_quota_usage()
 
         return {
             "symbol": sym_norm,
@@ -463,6 +493,7 @@ class QuantUnifiedHub:
             "critical_thinking": critical_audit,
             "calibrated_score": calibrated_score,
             "spread_pips_used": spread_est,
+            "quota_snapshot": quota_snapshot,
             "risk_verdict": risk_verdict,
             "horizon_risk_verdicts": horizon_risk_verdicts,
             "master_execution_approved": all_checks_passed,
@@ -477,6 +508,7 @@ class QuantUnifiedHub:
         crit = report.get("critical_thinking", {})
         risk = report["risk_verdict"]
         h_risks = report.get("horizon_risk_verdicts", {})
+        quota = report.get("quota_snapshot", {})
         pillars = report["three_pillars"]
         q_stat = pillars.get("quant_statistics", {})
         deriv = pillars.get("derivatives_microstructure", {})
@@ -498,9 +530,9 @@ class QuantUnifiedHub:
 
         lines = [
             f"🏛️ QUANT UNIFIED HUB 360° — {sym}",
-            f"• Waktu: {guard['wib_timestamp']} | Sesi: {guard['wib_session']} | Spread Dinamis: {report.get('spread_pips_used', '-')} pips",
-            f"• Harga Live: {px} ({src}) | Macro Bias: {report['macro_bias']} | Playbook: {report['active_playbook']}",
-            f"• SMT: {q_tel.get('smt', {}).get('smt_label', '-')} | Killzone Sweep: {q_tel.get('kz', {}).get('asian_sweep', '-')}",
+            f"• Waktu: {guard['wib_timestamp']} | Sesi: {guard['wib_session']} | Kuota Sesi: {quota.get('session_used', 0)}/3 (Harian: {quota.get('daily_used', 0)}/9)",
+            f"• Harga Live: {px} ({src}) | Spread Dinamis: {report.get('spread_pips_used', '-')} pips | Macro Bias: {report['macro_bias']}",
+            f"• Playbook: {report['active_playbook']} | SMT: {q_tel.get('smt', {}).get('smt_label', '-')} | Sweep: {q_tel.get('kz', {}).get('asian_sweep', '-')}",
             f"• Status Master: {status_badge}",
             "",
             "1️⃣ PETA 4 HORIZON HYBRID ALPHA (50% CE / OTE + LTF SHIFT + CLOSE/ABSORPTION):",
@@ -542,7 +574,7 @@ class QuantUnifiedHub:
                 f"• CFTC COT Bias: {cot.get('cot_institutional_bias', '-')} (Net: {cot.get('noncomm_net', '-')}) | Fear & Greed: {sent.get('fear_greed_value', '-')} ({sent.get('fear_greed_label', '-')})",
                 "",
                 "4️⃣ CRITICAL THINKING, DEBAT ADVERSARIAL & ANTI-HALUSINASI:",
-                f"• Skor Kalibrasi: Awal {jury.get('base_score', '-')} -> Juri {jury.get('final_score', '-')} -> Critical {crit.get('critical_score', '-')}/100 (Syarat Min: {crit.get('required_min_score', 75)})",
+                f"• Skor Kalibrasi: Awal {jury.get('base_score', '-')} -> Juri {jury.get('final_score', '-')} -> Critical {crit.get('critical_score', '-')}/100 (Syarat Min: {MIN_SIGNAL_SCORE})",
                 f"• Kontradiksi Antar-Mesin: {', '.join(crit.get('contradictions', [])) or 'NIHIL'}",
                 f"• Celah Halusinasi / Jebakan: {', '.join(crit.get('hallucination_traps', [])) or 'NIHIL'} | Angka Karangan Diblokir: {len(crit.get('fabricated_numbers_caught', []))}",
                 f"• {crit.get('prosecutor_critique', '-')}",
