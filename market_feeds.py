@@ -11,6 +11,16 @@ from youtube_transcript_api import YouTubeTranscriptApi
 
 
 class InstitutionalMarketFeeds:
+    def get_oanda_xauusd_live(self) -> float:
+        try:
+            from oanda_tradexyz_fusion import fetch_oanda_xauusd_tv
+            px = float(fetch_oanda_xauusd_tv().get("price") or 0.0)
+            if px > 0:
+                return px
+        except Exception:
+            pass
+        return 0.0
+
     def __init__(self):
         self.twelvedata_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
         self.fred_key = os.getenv("FRED_API_KEY", "").strip()
