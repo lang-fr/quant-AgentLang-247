@@ -200,16 +200,22 @@ class FlagshipAIRouter:
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": prompt})
 
-        for groq_model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+        groq_models = (
+            ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b")
+            if prefer_deep
+            else ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
+        )
+        for groq_model in groq_models:
             payload = {
                 "model": groq_model,
                 "messages": messages,
-                "temperature": 0.0,
-                "max_tokens": 1800,
+                "temperature": 0.2,
+                "max_tokens": 1800 if prefer_deep else 900,
             }
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
                 if resp.status_code >= 400:
+                    logger.warning(f"Groq [{groq_model}] HTTP {resp.status_code}: {resp.text[:160]}")
                     self.last_route_log[groq_model] = f"HTTP {resp.status_code}: {resp.text[:120]}"
                     continue
                 data = resp.json()
@@ -248,7 +254,7 @@ class FlagshipAIRouter:
         res, label = self._call_groq_backup("Balas hanya kata: OK")
         if res:
             return True, f"Aktif ({label})"
-        return False, self.last_route_log.get("llama-3.3-70b-versatile", "Gagal terhubung ke Groq")
+        return False, self.last_route_log.get("openai/gpt-oss-120b", "Gagal terhubung ke Groq")
 
     def generate(
         self,
@@ -269,9 +275,9 @@ class FlagshipAIRouter:
 
         if role == "setup":
             self.setup_engine = "Quant Deterministic Engine"
-        else:
-            self.analysis_engine = "Quant Deterministic Engine"
-        return "Setup divalidasi oleh konfluensi MTF, zona OTE Fibonacci, dan struktur SMC/Orderflow."
+            return "Setup divalidasi oleh konfluensi MTF, zona OTE Fibonacci, dan struktur SMC/Orderflow."
+        self.analysis_engine = "Quant Deterministic Engine"
+        return "" 
 
     def generate_with_flagship_cascade(self, prompt: str, system_instruction: str = "") -> Tuple[str, str]:
         text = self.generate(prompt, system_instruction, prefer_deep_reasoning=True, role="analysis")

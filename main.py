@@ -327,7 +327,7 @@ def ask_ai_router(
                 prompt=prompt,
                 system_instruction=merged_sys,
                 prefer_deep_reasoning=deep,
-                role="analysis" if deep else "setup",
+                role="analysis",
             )
             if r_out:
                 res = r_out
@@ -909,19 +909,35 @@ def auto_breaking_news_watcher_loop():
                 if not is_news_seen_and_mark(item["hash"], item["source"], item["title"]):
                     fresh_batch.append(item)
 
-            if fresh_batch:
-                raw_lines = "\n".join(f"- [{b['source']}] {b['title']}" for b in fresh_batch)
+            macro_kw = (
+                "fed", "fomc", "powell", "cpi", "pce", "nfp", "payroll", "inflation",
+                "rate", "yield", "treasury", "gold", "xau", "dxy", "dollar", "usd",
+                "btc", "bitcoin", "crypto", "etf", "tariff", "trump", "war", "iran",
+                "russia", "ukraine", "china", "boj", "ecb", "rbnz", "boe", "gdp", "oil", "opec"
+            )
+            relevant_batch = [
+                b for b in fresh_batch
+                if any(k in b["title"].lower() for k in macro_kw)
+            ]
+            if relevant_batch:
+                raw_lines = "\n".join(f"- [{b['source']}] {b['title']}" for b in relevant_batch[:3])
                 prompt = (
-                    f"BREAKING NEWS DADAKAN BARU TERDETEKSI:\n{raw_lines}\n\n"
-                    f"1. Terjemahkan ke Bahasa Indonesia secara singkat dan jelas.\n"
-                    f"2. Sebutkan apakah sentimennya BULLISH atau BEARISH untuk XAUUSD (Emas), DXY, dan BTCUSDT."
+                    f"Headline berita makro/pasar:\n{raw_lines}\n\n"
+                    f"Terjemahkan singkat ke Bahasa Indonesia (1-2 kalimat) dan sebutkan bias singkat (BULLISH/BEARISH/NETRAL) untuk XAUUSD, DXY, dan BTCUSDT."
                 )
-                ai_note, eng = ask_ai_router(prompt, deep=False, verified_context=raw_lines)
+                ai_note = ai_router.generate(
+                    prompt=prompt,
+                    system_instruction="Anda analis makro institusional. Jawab singkat, padat, maksimal 4 baris tanpa simbol *, #, <, >.",
+                    prefer_deep_reasoning=False,
+                    role="news",
+                )
+                eng = getattr(ai_router, "analysis_engine", "Groq")
                 now_str = datetime.datetime.now(WIB).strftime("%H:%M:%S WIB")
+                dampak_txt = f"📊 DAMPAK PASAR ({eng}):\n{ai_note}" if ai_note else "📊 DAMPAK PASAR: Menunggu konfirmasi sesi market."
                 alert_msg = (
-                    f"🚨 BREAKING NEWS OTOMATIS ({now_str})\n\n"
+                    f"🚨 BREAKING NEWS MAKRO ({now_str})\n\n"
                     f"{raw_lines}\n\n"
-                    f"📊 DAMPAK PASAR ({eng}):\n{ai_note}"
+                    f"{dampak_txt}"
                 )
                 send_telegram(alert_msg)
         except Exception as e:
@@ -1044,6 +1060,11 @@ def handle_speech_transcript(url_arg: str):
 
 
 def build_enriched_chat_query(user_text: str) -> str:
+    txt_low = user_text.strip().lower()
+    market_terms = ("xau", "gold", "emas", "btc", "bitcoin", "dxy", "usd", "market", "pasar", "analisa", "analisis", "setup", "entry", "sell", "buy", "fomc", "news", "berita", "harga", "cek", "report")
+    if len(txt_low.split()) <= 5 and not any(t in txt_low for t in market_terms):
+        return f"Pesan user: {user_text}\nJawab santai, ramah, singkat, dan langsung ke inti sebagai asisten AI Quant Trading (tanpa mengarang angka harga)."
+
     """
     Menyuntikkan kronologi historis FOMC/NFP/PCE/Yields + jadwal USD + berita live + cache scan terakhir
     setiap kali Anda bertanya bebas di Telegram agar AI tidak pernah kekurangan data.
