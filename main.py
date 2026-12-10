@@ -1,4 +1,9 @@
 try:
+    import cftc_cot_gold
+except Exception as _cot_err:
+    cftc_cot_gold = None
+    print(f'[WARN] cftc_cot_gold belum aktif: {_cot_err}')
+try:
     import crypto_etf_whale_intel
 except Exception as _cew_err:
     crypto_etf_whale_intel = None
@@ -1369,6 +1374,7 @@ def build_enriched_chat_query(user_text: str) -> str:
         blackout, active_ev = feeds.check_usd_news_blackout()
         headlines = [h["title"] for h in feeds.fetch_realtime_breaking_news(limit=4)]
         context_block = {
+            "cftc_cot_gold_xauusd": (cftc_cot_gold.fetch_cftc_gold_cot() if cftc_cot_gold else {}),
             "crypto_etf_whale_intel": (crypto_etf_whale_intel.collect_crypto_etf_whale_bundle() if crypto_etf_whale_intel else {}),
             "macro_calendar_liquidity": (
                 MacroCalendarLiquidityHub().collect_full_macro_liquidity_bundle()
@@ -1962,6 +1968,12 @@ def telegram_polling_loop():
                     else:
                         send_telegram("⏳ Mengambil data Farside BTC Spot ETF, CryptoPanic, CCXT Funding & Whale...")
                         threading.Thread(target=lambda: send_telegram(crypto_etf_whale_intel.format_etf_whale_report(crypto_etf_whale_intel.collect_crypto_etf_whale_bundle(force_refresh=True))), daemon=True).start()
+                elif low == "/cot":
+                    if cftc_cot_gold is None:
+                        send_telegram("Modul cftc_cot_gold belum aktif.")
+                    else:
+                        send_telegram("⏳ Mengambil data CFTC COT Report COMEX Gold (XAUUSD)...")
+                        threading.Thread(target=lambda: send_telegram(cftc_cot_gold.format_cot_report(cftc_cot_gold.fetch_cftc_gold_cot(force_refresh=True))), daemon=True).start()
                 elif low == "/news":
                     threading.Thread(target=handle_breaking_news, daemon=True).start()
                 elif low.startswith("/pantau_pidato"):
