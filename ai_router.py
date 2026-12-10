@@ -129,11 +129,11 @@ class FlagshipAIRouter:
         if not self.gemini_api_key:
             return None, ""
 
-        safe_prompt = prompt[:14000]
+        safe_prompt = prompt[:9000]
         ordered = (
-            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
+            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite"]
             if prefer_deep
-            else [self.gemini_model, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", self.gemini_deep_model]
+            else [self.gemini_model, "gemini-3.5-flash-lite", self.gemini_deep_model]
         )
         seen = set()
         for model_name in ordered:
@@ -204,6 +204,38 @@ class FlagshipAIRouter:
                 return res, model_name
             if code in (401, 403, 429):
                 break
+        return None, ""
+
+
+    def _call_custom_openai_compatible(self, prompt: str, system_instruction: str = "") -> Tuple[Optional[str], str]:
+        api_key = os.getenv("CUSTOM_LLM_API_KEY", "").strip()
+        base_url = os.getenv("CUSTOM_LLM_BASE_URL", "").strip().rstrip("/")
+        model = os.getenv("CUSTOM_LLM_MODEL", "").strip()
+        if not (api_key and base_url and model):
+            return None, ""
+        try:
+            endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+            r = requests.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_instruction or "Jawab ringkas dan akurat."},
+                        {"role": "user", "content": prompt[:8000]},
+                    ],
+                    "temperature": 0.2,
+                    "max_tokens": 1200,
+                },
+                timeout=25,
+            )
+            if r.status_code < 400:
+                ch = (r.json().get("choices") or [{}])[0]
+                txt = ((ch.get("message") or {}).get("content") or "").strip()
+                if txt:
+                    return clean_plain_text(txt), f"{model} (Custom)"
+        except Exception as e:
+            logger.warning(f"Custom LLM error: {e}")
         return None, ""
 
     def _call_groq_backup(
