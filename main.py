@@ -2151,7 +2151,7 @@ def telegram_polling_loop():
                             send_telegram('🤖 AgentLang aktif & online (Gemini router OK). Kirim /report, /hub xau, /hub btc, /etf, /cot, /audit, foto chart, atau pertanyaan riset.')
                             return
                         try:
-                            if any(w in str(m.get("text", "")).lower() for w in ("glitch", "feed jadwalnya kosong", "tidak ada event ekonomi spesifik")):
+                            if any(w in str(q or "").lower() for w in ("glitch", "feed jadwalnya kosong", "tidak ada event ekonomi spesifik")):
                                 CHAT_HISTORY.clear()
                             hist_lines = [f"{m['role']}: {m['text']}" for m in CHAT_HISTORY[-4:]]
                             hist_block = "\n".join(hist_lines) if hist_lines else "(Awal obrolan)"
