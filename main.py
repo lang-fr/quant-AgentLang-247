@@ -1,4 +1,26 @@
 try:
+    import autonomous_hands
+except Exception as _ah_err:
+    autonomous_hands = None
+    print(f'[WARN] autonomous_hands belum aktif: {_ah_err}')
+
+def send_telegram_inline_buttons(text: str, buttons: list) -> None:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        requests.post(
+            f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage',
+            json={
+                'chat_id': TELEGRAM_CHAT_ID,
+                'text': text[:4000],
+                'reply_markup': {'inline_keyboard': buttons},
+            },
+            timeout=10,
+        )
+    except Exception as _btn_err:
+        print(f'[BTN ERR] {_btn_err}')
+
+try:
     import cftc_cot_gold
 except Exception as _cot_err:
     cftc_cot_gold = None
@@ -1404,6 +1426,10 @@ def build_enriched_chat_query(user_text: str) -> str:
 
 
 def process_callback_query(cb: dict):
+    try:
+        _cb_data = str((cb or {}).get("data", "") if "cb" in locals() else "")
+    except Exception:
+        _cb_data = ""
     cb_id = cb["id"]
     data = cb.get("data", "")
     from_id = str(cb.get("from", {}).get("id", ""))
