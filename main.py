@@ -1446,6 +1446,20 @@ def process_callback_query(cb: dict):
     if TELEGRAM_CHAT_ID and from_id != TELEGRAM_CHAT_ID:
         return
 
+    _patch_raw = locals().get('data') or locals().get('cb_data') or (data if isinstance(locals().get('data'), str) else '')
+    if isinstance(_patch_raw, str) and (_patch_raw.startswith('patch_ok:') or _patch_raw.startswith('patch_no:')):
+        _pid = _patch_raw.split(':', 1)[1]
+        if _patch_raw.startswith('patch_no:'):
+            if autonomous_hands:
+                autonomous_hands.PENDING_PATCHES.pop(_pid, None)
+            send_telegram(f'❌ Usulan Patch #{_pid} dibatalkan.')
+            return
+        if autonomous_hands:
+            _ok, _pmsg = autonomous_hands.apply_approved_patch(_pid)
+            send_telegram(_pmsg)
+            if _ok:
+                threading.Thread(target=lambda: (__import__('time').sleep(2), __import__('os').system('systemctl restart agentlang.service')), daemon=True).start()
+        return
     parts = data.split("_")
     if len(parts) == 2 and parts[0] == "reject":
         sid = int(parts[1])
@@ -2270,6 +2284,13 @@ def drain_telegram_updates_briefly(duration_sec: int = 25):
                     if m_txt and not m_txt.startswith("/") and (not TELEGRAM_CHAT_ID or m_cid == TELEGRAM_CHAT_ID):
                         try:
                             enriched_q = build_enriched_chat_query(m_txt)
+                            if autonomous_hands is not None:
+                                _q_src = locals().get('q') or locals().get('m_txt') or locals().get('text') or ''
+                                _ctx_src = locals().get('enriched_q') or ''
+                                _auto_ans = autonomous_hands.run_autonomous_agent_turn(user_message=_q_src, enriched_context=_ctx_src, send_telegram_with_buttons_fn=send_telegram_inline_buttons)
+                                if _auto_ans and str(_auto_ans).strip():
+                                    send_telegram(_auto_ans)
+                                    return
                             rep_txt = handle_grounded_telegram_chat(
                                 user_message=enriched_q,
                                 feeds=feeds,
