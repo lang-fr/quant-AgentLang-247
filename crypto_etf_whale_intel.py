@@ -223,7 +223,7 @@ def format_etf_whale_report(bundle: Dict[str, Any]) -> str:
     lines.append("1️⃣ Farside BTC Spot ETF Flow (US$m):")
     hdrs = etf.get("headers") or etf.get("columns") or []
     if isinstance(hdrs, (list, tuple)) and hdrs:
-        lines.append(f"• Kolom: " + " | ".join(str(h).strip() for h in hdrs if str(h).strip()))
+        lines.append("• Kolom: " + " | ".join(str(h).strip() for h in hdrs if str(h).strip()))
     rows = etf.get("recent_table_rows") or []
     if rows:
         for r in rows[-4:]:
