@@ -7,13 +7,23 @@ from dotenv import load_dotenv
 
 load_dotenv()
 logger = logging.getLogger("FlagshipAIRouter")
+import time as _time
+
+_MODEL_COOLDOWNS: Dict[str, float] = {}
+
+def _is_model_ready(model_name: str) -> bool:
+    return _time.time() >= _MODEL_COOLDOWNS.get(model_name, 0.0)
+
+def _mark_model_cooldown(model_name: str, seconds: int = 180) -> None:
+    _MODEL_COOLDOWNS[model_name] = _time.time() + seconds
+
 
 
 def clean_plain_text(text: str) -> str:
     """Membersihkan simbol markdown/HTML (*, #, <, >) agar output Telegram rapi."""
     if not text:
         return ""
-    cleaned = re.sub(r"<[^>]+>", "", str(text))
+    cleaned = re.sub(r"</?[a-zA-Z][^>]*>", "", str(text))
     cleaned = cleaned.replace("<>", "").replace("<", "(").replace(">", ")")
     cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
     cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", "", cleaned)
@@ -43,17 +53,18 @@ class FlagshipAIRouter:
 
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         self.gemini_deep_model = os.getenv("GEMINI_DEEP_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-        self.thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "HIGH").strip().upper() or "HIGH"
+        self.thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "AUTO").strip().upper() or "HIGH"
+        self.groq_reasoning_effort = os.getenv("GROQ_REASONING_EFFORT", "AUTO").strip().upper() or "AUTO"
         self.anthropic_model = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514").strip()
 
-        self.timeout = timeout
+        self.timeout = min(int(timeout), 12)
         self.setup_engine = "Quant Deterministic Engine"
         self.analysis_engine = "Quant Deterministic Engine"
         self.last_status = "IDLE"
         self.last_route_log: Dict[str, str] = {}
 
     def _post_gemini(
-        self, model_name: str, prompt: str, system_instruction: str = "", use_thinking: bool = True
+        self, model_name: str, prompt: str, system_instruction: str = "", use_thinking: bool = True, use_web_search: bool = False
     ) -> Tuple[Optional[str], int]:
         if not self.gemini_api_key or not model_name:
             return None, 0
@@ -79,8 +90,12 @@ class FlagshipAIRouter:
         }
         if system_instruction:
             payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+        if use_web_search:
+            payload["tools"] = [{"google_search": {}}]
 
         try:
+            if getattr(self, "thinking_level", "AUTO").upper() == "AUTO" and isinstance(payload.get("generationConfig"), dict):
+                payload["generationConfig"].pop("thinkingConfig", None)
             resp = requests.post(url, json=payload, timeout=self.timeout)
             if resp.status_code == 400 and use_thinking and "thinkingConfig" in gen_config:
                 return self._post_gemini(model_name, prompt, system_instruction, use_thinking=False)
@@ -114,21 +129,27 @@ class FlagshipAIRouter:
         if not self.gemini_api_key:
             return None, ""
 
+        safe_prompt = prompt[:14000]
         ordered = (
-            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite"]
+            [self.gemini_deep_model, self.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash"]
             if prefer_deep
-            else [self.gemini_model, self.gemini_deep_model, "gemini-3.5-flash-lite"]
+            else [self.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash", self.gemini_deep_model]
         )
         seen = set()
         for model_name in ordered:
-            if not model_name or model_name in seen:
+            if not model_name or model_name in seen or not _is_model_ready(model_name):
                 continue
             seen.add(model_name)
-            res, code = self._post_gemini(model_name, prompt, system_instruction, use_thinking=True)
+            try:
+                res, code = self._post_gemini(model_name, safe_prompt, system_instruction)
+            except TypeError:
+                res, code = self._post_gemini(model_name, safe_prompt, system_instruction, use_thinking=False)
             if res:
-                label = f"{model_name} (Thinking {self.thinking_level})" if model_name.startswith("gemini-3") else model_name
-                return res, label
-            if code in (401, 403, 429):
+                return res, model_name
+            if code in (429, 503):
+                _mark_model_cooldown(model_name, 180)
+                continue
+            if code in (401, 403):
                 break
         return None, ""
 
@@ -197,26 +218,24 @@ class FlagshipAIRouter:
         }
         messages = []
         if system_instruction:
-            messages.append({"role": "system", "content": system_instruction})
-        messages.append({"role": "user", "content": prompt})
+            messages.append({"role": "system", "content": system_instruction[:2000]})
+        messages.append({"role": "user", "content": prompt[:7500]})
 
-        groq_models = (
-            ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b")
-            if prefer_deep
-            else ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
-        )
-        for groq_model in groq_models:
+        for groq_model in ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"):
+            if not _is_model_ready(groq_model):
+                continue
             payload = {
                 "model": groq_model,
                 "messages": messages,
-                "temperature": 0.2,
-                "max_tokens": 1800 if prefer_deep else 900,
+                "temperature": 0.0,
+                "max_tokens": 1600,
             }
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
                 if resp.status_code >= 400:
-                    logger.warning(f"Groq [{groq_model}] HTTP {resp.status_code}: {resp.text[:160]}")
                     self.last_route_log[groq_model] = f"HTTP {resp.status_code}: {resp.text[:120]}"
+                    if resp.status_code in (429, 503):
+                        _mark_model_cooldown(groq_model, 120)
                     continue
                 data = resp.json()
                 choices = data.get("choices") or []
@@ -261,11 +280,18 @@ class FlagshipAIRouter:
         prompt: str,
         system_instruction: str = "",
         prefer_deep_reasoning: bool = False,
-        role: str = "analysis",
+        role: str = "analysis", use_web_search: bool = False, prefer_fast_groq: bool = False,
     ) -> str:
-        order = [self._call_gemini_cascade, self._call_anthropic_cascade, self._call_groq_backup]
+        order = [self._call_groq_backup, self._call_gemini_cascade] if prefer_fast_groq else [self._call_gemini_cascade, self._call_anthropic_cascade, self._call_groq_backup]
         for fn in order:
-            res, engine_label = fn(prompt, system_instruction, prefer_deep=prefer_deep_reasoning)
+            if fn == self._call_gemini_cascade:
+                res, engine_label = fn(
+                    prompt, system_instruction,
+                    prefer_deep=prefer_deep_reasoning,
+                    use_web_search=use_web_search,
+                )
+            else:
+                res, engine_label = fn(prompt, system_instruction, prefer_deep=prefer_deep_reasoning)
             if res:
                 if role == "setup":
                     self.setup_engine = engine_label

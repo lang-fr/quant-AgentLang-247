@@ -5,3 +5,9 @@ __pycache__/
 .env
 .venv/
 venv/
+_archive/
+.env*
+*.db*
+*.log
+*.bak*
+*.local_bak

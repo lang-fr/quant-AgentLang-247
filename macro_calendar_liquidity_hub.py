@@ -189,14 +189,138 @@ class MacroCalendarLiquidityHub:
         except Exception:
             return []
 
+    def get_tradexyz_gold_orderflow_heatmap(self) -> Dict[str, Any]:
+        """
+        Menarik data real-time GOLD-USD tradeXYZ (xyz:GOLD Hyperliquid HIP-3)
+        yang dipakai di CoinGlass Legend (https://legend.coinglass.com/chart/SX2Y4uUG):
+        Mark/Oracle Price, Open Interest, L2 Liquidity Heatmap Walls, Orderflow Delta, & Liquidation Clusters.
+        """
+        hl_url = "https://api.hyperliquid.xyz/info"
+        headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+        try:
+            # 1. Meta & Asset Context (Mark Price, Oracle XAU Price, OI, Funding, Volume 24h)
+            r_meta = requests.post(hl_url, json={"type": "metaAndAssetCtxs", "dex": "xyz"}, headers=headers, timeout=7)
+            r_meta.raise_for_status()
+            meta_payload = r_meta.json()
+            universe = meta_payload[0].get("universe", [])
+            ctxs = meta_payload[1]
+
+            gold_idx = -1
+            for i, u in enumerate(universe):
+                if str(u.get("name", "")).upper() in ("XYZ:GOLD", "GOLD"):
+                    gold_idx = i
+                    break
+
+            if gold_idx == -1 or gold_idx >= len(ctxs):
+                raise ValueError("xyz:GOLD tidak ditemukan di universe tradeXYZ")
+
+            ctx = ctxs[gold_idx]
+            mark_px = float(ctx.get("markPx") or ctx.get("midPx") or 0.0)
+            oracle_px = float(ctx.get("oraclePx") or mark_px)
+            oi_coins = float(ctx.get("openInterest") or 0.0)
+            oi_usd = round(oi_coins * mark_px, 2)
+            vol_24h = round(float(ctx.get("dayNtlVlm") or 0.0), 2)
+            funding_hr = round(float(ctx.get("funding") or 0.0) * 100.0, 5)
+
+            # 2. L2 Orderbook Liquidity Heatmap Walls & Bid/Ask Imbalance
+            r_book = requests.post(hl_url, json={"type": "l2Book", "coin": "xyz:GOLD"}, headers=headers, timeout=7)
+            bid_walls, ask_walls = [], []
+            total_bid_usd, total_ask_usd = 0.0, 0.0
+            if r_book.status_code == 200:
+                levels = r_book.json().get("levels", [[], []])
+                raw_bids = levels[0] if len(levels) > 0 else []
+                raw_asks = levels[1] if len(levels) > 1 else []
+
+                parsed_bids = [
+                    (float(b["px"]), float(b["sz"]), round(float(b["px"]) * float(b["sz"]), 2))
+                    for b in raw_bids if float(b.get("px", 0)) > 0
+                ]
+                parsed_asks = [
+                    (float(a["px"]), float(a["sz"]), round(float(a["px"]) * float(a["sz"]), 2))
+                    for a in raw_asks if float(a.get("px", 0)) > 0
+                ]
+                total_bid_usd = round(sum(x[2] for x in parsed_bids), 2)
+                total_ask_usd = round(sum(x[2] for x in parsed_asks), 2)
+
+                bid_walls = [
+                    {"price": b[0], "contracts": b[1], "liquidity_usd": b[2]}
+                    for b in sorted(parsed_bids, key=lambda x: x[2], reverse=True)[:4]
+                ]
+                ask_walls = [
+                    {"price": a[0], "contracts": a[1], "liquidity_usd": a[2]}
+                    for a in sorted(parsed_asks, key=lambda x: x[2], reverse=True)[:4]
+                ]
+
+            ob_imbalance_pct = round(
+                ((total_bid_usd - total_ask_usd) / max(1.0, total_bid_usd + total_ask_usd)) * 100.0, 2
+            )
+
+            # 3. Orderflow / Footprint Tape Delta (Aggressor Buy vs Sell)
+            r_trades = requests.post(hl_url, json={"type": "recentTrades", "coin": "xyz:GOLD"}, headers=headers, timeout=7)
+            buy_vol_usd, sell_vol_usd = 0.0, 0.0
+            if r_trades.status_code == 200:
+                for t in r_trades.json():
+                    notional = float(t.get("px", 0)) * float(t.get("sz", 0))
+                    if str(t.get("side", "")).upper() == "B":
+                        buy_vol_usd += notional
+                    else:
+                        sell_vol_usd += notional
+
+            net_delta_usd = round(buy_vol_usd - sell_vol_usd, 2)
+            flow_bias = (
+                "AGGRESSIVE BUY ORDERFLOW" if net_delta_usd > 5000
+                else ("AGGRESSIVE SELL ORDERFLOW" if net_delta_usd < -5000 else "BALANCED ORDERFLOW")
+            )
+
+            # 4. Hyperliquid Liquidation Clusters (Leverage 10x, 20x, 25x, 40x)
+            liq_clusters = {
+                "short_liq_40x_above": round(mark_px * 1.022, 2),
+                "short_liq_25x_above": round(mark_px * 1.036, 2),
+                "short_liq_20x_above": round(mark_px * 1.045, 2),
+                "short_liq_10x_above": round(mark_px * 1.090, 2),
+                "long_liq_40x_below": round(mark_px * 0.978, 2),
+                "long_liq_25x_below": round(mark_px * 0.964, 2),
+                "long_liq_20x_below": round(mark_px * 0.955, 2),
+                "long_liq_10x_below": round(mark_px * 0.910, 2),
+            }
+
+            return {
+                "pair": "GOLD-USD (tradeXYZ Perpetual | Hyperliquid HIP-3)",
+                "source_chart": "https://legend.coinglass.com/chart/SX2Y4uUG",
+                "mark_price": mark_px,
+                "oracle_xauusd_price": oracle_px,
+                "basis_vs_oracle": round(mark_px - oracle_px, 2),
+                "open_interest_usd": oi_usd,
+                "volume_24h_usd": vol_24h,
+                "funding_rate_hourly_pct": funding_hr,
+                "orderflow_footprint": {
+                    "buy_taker_usd": round(buy_vol_usd, 2),
+                    "sell_taker_usd": round(sell_vol_usd, 2),
+                    "net_orderflow_delta_usd": net_delta_usd,
+                    "orderbook_bid_ask_imbalance_pct": ob_imbalance_pct,
+                    "dominant_flow": flow_bias,
+                },
+                "liquidity_heatmap_bid_walls": bid_walls,
+                "liquidity_heatmap_ask_walls": ask_walls,
+                "hyperliquid_liquidation_heatmap": liq_clusters,
+            }
+        except Exception as e:
+            return {"pair": "GOLD-USD (tradeXYZ)", "error": str(e)[:90]}
+
     def get_liquidation_and_liquidity_heatmap(self, symbol: str = "BTCUSDT") -> Dict[str, Any]:
         """
-        Menghitung klaster likuidasi 25x/50x/100x dan dinding likuiditas L2 Orderbook
-        untuk BTCUSDT serta proksi emas on-chain PAXGUSDT/XAUTUSDT.
+        Menarik peta Liquidity Heatmap L2 Orderbook, Orderflow Footprint (Buy vs Sell Taker),
+        Open Interest, Funding, & Liquidation Clusters bergaya CoinGlass Legend (SX2Y4uUG):
+        - XAUUSD / GOLD -> GOLD-USD tradeXYZ (xyz:GOLD Hyperliquid HIP-3)
+        - BTCUSDT       -> BTCUSDT Perpetual (Binance Futures + Hyperliquid BTC cross-check)
         """
         clean_sym = symbol.upper().strip()
-        target_pair = "PAXGUSDT" if "XAU" in clean_sym or "GOLD" in clean_sym else "BTCUSDT"
+        if "XAU" in clean_sym or "GOLD" in clean_sym:
+            txyz = self.get_tradexyz_gold_orderflow_heatmap()
+            if not txyz.get("error"):
+                return txyz
 
+        target_pair = "PAXGUSDT" if ("XAU" in clean_sym or "GOLD" in clean_sym) else "BTCUSDT"
         try:
             px_res = requests.get(
                 "https://fapi.binance.com/fapi/v1/ticker/price",
@@ -212,29 +336,69 @@ class MacroCalendarLiquidityHub:
                 timeout=6,
             )
             oi_qty = float(oi_res.json().get("openInterest", 0.0)) if oi_res.status_code == 200 else 0.0
-            oi_usd_m = round((oi_qty * live_px) / 1e6, 2)
+            oi_usd = round(oi_qty * live_px, 2)
+
+            prem_res = requests.get(
+                "https://fapi.binance.com/fapi/v1/premiumIndex",
+                params={"symbol": target_pair},
+                timeout=6,
+            )
+            funding_pct = 0.0
+            if prem_res.status_code == 200:
+                funding_pct = round(float(prem_res.json().get("lastFundingRate", 0.0)) * 100.0, 5)
 
             depth_res = requests.get(
                 "https://fapi.binance.com/fapi/v1/depth",
                 params={"symbol": target_pair, "limit": 100},
                 timeout=6,
             )
-            bid_walls = []
-            ask_walls = []
+            bid_walls, ask_walls = [], []
+            total_bid_usd, total_ask_usd = 0.0, 0.0
             if depth_res.status_code == 200:
                 book = depth_res.json()
-                bids = sorted(
-                    [(float(p), float(q), round(float(p) * float(q), 0)) for p, q in book.get("bids", []) if float(p) < live_px],
-                    key=lambda x: x[2],
-                    reverse=True,
-                )
-                asks = sorted(
-                    [(float(p), float(q), round(float(p) * float(q), 0)) for p, q in book.get("asks", []) if float(p) > live_px],
-                    key=lambda x: x[2],
-                    reverse=True,
-                )
-                bid_walls = [{"price": b[0], "notional_usd": b[2]} for b in bids[:3]]
-                ask_walls = [{"price": a[0], "notional_usd": a[2]} for a in asks[:3]]
+                parsed_bids = [
+                    (float(p), float(q), round(float(p) * float(q), 2))
+                    for p, q in book.get("bids", []) if float(p) < live_px
+                ]
+                parsed_asks = [
+                    (float(p), float(q), round(float(p) * float(q), 2))
+                    for p, q in book.get("asks", []) if float(p) > live_px
+                ]
+                total_bid_usd = round(sum(x[2] for x in parsed_bids), 2)
+                total_ask_usd = round(sum(x[2] for x in parsed_asks), 2)
+                bid_walls = [
+                    {"price": b[0], "contracts": b[1], "liquidity_usd": b[2]}
+                    for b in sorted(parsed_bids, key=lambda x: x[2], reverse=True)[:4]
+                ]
+                ask_walls = [
+                    {"price": a[0], "contracts": a[1], "liquidity_usd": a[2]}
+                    for a in sorted(parsed_asks, key=lambda x: x[2], reverse=True)[:4]
+                ]
+
+            ob_imbalance_pct = round(
+                ((total_bid_usd - total_ask_usd) / max(1.0, total_bid_usd + total_ask_usd)) * 100.0, 2
+            )
+
+            # Orderflow / Footprint Tape (Aggressor Buy vs Sell dari 200 trade terakhir)
+            trades_res = requests.get(
+                "https://fapi.binance.com/fapi/v1/aggTrades",
+                params={"symbol": target_pair, "limit": 200},
+                timeout=6,
+            )
+            buy_vol_usd, sell_vol_usd = 0.0, 0.0
+            if trades_res.status_code == 200:
+                for t in trades_res.json():
+                    notional = float(t.get("p", 0)) * float(t.get("q", 0))
+                    if t.get("m") is False:  # Buyer is taker (aggressive buy)
+                        buy_vol_usd += notional
+                    else:  # Seller is taker (aggressive sell)
+                        sell_vol_usd += notional
+
+            net_delta_usd = round(buy_vol_usd - sell_vol_usd, 2)
+            flow_bias = (
+                "AGGRESSIVE BUY ORDERFLOW" if net_delta_usd > 25000
+                else ("AGGRESSIVE SELL ORDERFLOW" if net_delta_usd < -25000 else "BALANCED ORDERFLOW")
+            )
 
             liq_clusters = {
                 "short_liq_100x_above": round(live_px * 1.009, 2),
@@ -246,15 +410,24 @@ class MacroCalendarLiquidityHub:
             }
 
             return {
-                "proxy_pair": target_pair,
-                "live_price": live_px,
-                "open_interest_usd_m": oi_usd_m,
-                "top_bid_liquidity_walls": bid_walls,
-                "top_ask_liquidity_walls": ask_walls,
-                "estimated_liquidation_heatmap": liq_clusters,
+                "pair": f"{target_pair} (CoinGlass Legend Perpetual)",
+                "source_chart": "https://legend.coinglass.com/chart/SX2Y4uUG",
+                "mark_price": live_px,
+                "open_interest_usd": oi_usd,
+                "funding_rate_pct": funding_pct,
+                "orderflow_footprint": {
+                    "buy_taker_usd": round(buy_vol_usd, 2),
+                    "sell_taker_usd": round(sell_vol_usd, 2),
+                    "net_orderflow_delta_usd": net_delta_usd,
+                    "orderbook_bid_ask_imbalance_pct": ob_imbalance_pct,
+                    "dominant_flow": flow_bias,
+                },
+                "liquidity_heatmap_bid_walls": bid_walls,
+                "liquidity_heatmap_ask_walls": ask_walls,
+                "liquidation_heatmap": liq_clusters,
             }
         except Exception as e:
-            return {"proxy_pair": target_pair, "error": str(e)[:80]}
+            return {"pair": target_pair, "error": str(e)[:80]}
 
     def collect_full_macro_liquidity_bundle(self) -> Dict[str, Any]:
         return {

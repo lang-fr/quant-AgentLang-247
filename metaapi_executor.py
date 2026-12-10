@@ -1,3 +1,15 @@
+try:
+    from dotenv import load_dotenv
+    load_dotenv('/root/quant-AgentLang-247/.env', override=True)
+except Exception:
+    pass
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv('/root/quant-AgentLang-247/.env')
+except Exception:
+    pass
+
 import os
 from typing import Dict, Any, Optional
 import requests

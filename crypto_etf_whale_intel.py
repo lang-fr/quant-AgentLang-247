@@ -1,0 +1,232 @@
+import os
+import re
+import time
+import xml.etree.ElementTree as ET
+from typing import Dict, Any, List
+import requests
+from dotenv import load_dotenv
+
+load_dotenv("/root/quant-AgentLang-247/.env")
+
+_CACHE: Dict[str, Any] = {"ts": 0.0, "bundle": None}
+CACHE_TTL_SEC = 900  # 15 menit agar hemat kuota & cepat saat chat
+
+def fetch_btc_spot_etf_flow() -> Dict[str, Any]:
+    """Menarik ringkasan arus masuk/keluar ETF Bitcoin Spot dari Farside Investors."""
+    url = "https://r.jina.ai/https://farside.co.uk/btc/"
+    headers = {"User-Agent": "Mozilla/5.0", "X-Return-Format": "markdown"}
+    try:
+        r = requests.get(url, headers=headers, timeout=18)
+        if r.status_code != 200 or not r.text.strip():
+            return {"source": "Farside Investors", "status": f"HTTP {r.status_code}", "recent_rows": []}
+
+        lines = [ln.strip() for ln in r.text.splitlines() if "|" in ln]
+        date_rows = [
+            ln for ln in lines
+            if re.search(r"\b\d{1,2}\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+202\d\b", ln, re.I)
+            or re.search(r"\b(Total|Average|Maximum|Minimum)\b", ln, re.I)
+        ]
+        recent = date_rows[-6:] if date_rows else lines[-6:]
+        return {
+            "source": "Farside Investors (BTC Spot ETF Flow, US$m)",
+            "status": "OK",
+            "recent_table_rows": recent,
+        }
+    except Exception as e:
+        return {"source": "Farside Investors", "status": f"error: {str(e)[:80]}", "recent_rows": []}
+
+def fetch_cryptopanic_sentiment(limit: int = 6) -> Dict[str, Any]:
+    """Menarik headline & skor sentimen kripto dari CryptoPanic API atau RSS publik."""
+    api_key = os.getenv("CRYPTOPANIC_API_KEY", "").strip()
+    items: List[Dict[str, str]] = []
+    bull_cnt = 0
+    bear_cnt = 0
+
+    bull_words = ("surge", "rally", "inflow", "approve", "bull", "soar", "record high", "etf buy", "accumulate", "breakout")
+    bear_words = ("crash", "plunge", "outflow", "hack", "ban", "sec sue", "bear", "dump", "liquidat", "drop", "exploit")
+
+    if api_key:
+        try:
+            r = requests.get(
+                "https://cryptopanic.com/api/v1/posts/",
+                params={"auth_token": api_key, "public": "true", "currencies": "BTC,ETH,SOL"},
+                timeout=10,
+            )
+            if r.status_code == 200:
+                for p in (r.json().get("results") or [])[:limit]:
+                    title = str(p.get("title", "")).strip()
+                    votes = p.get("votes") or {}
+                    pos = int(votes.get("positive", 0) or 0)
+                    neg = int(votes.get("negative", 0) or 0)
+                    sentiment = "BULLISH" if pos > neg else ("BEARISH" if neg > pos else "NEUTRAL")
+                    if sentiment == "BULLISH":
+                        bull_cnt += 1
+                    elif sentiment == "BEARISH":
+                        bear_cnt += 1
+                    items.append({"title": title, "sentiment": sentiment, "source": "CryptoPanic API"})
+        except Exception:
+            pass
+
+    if not items:
+        try:
+            r = requests.get("https://cryptopanic.com/news/rss/", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            if r.status_code == 200:
+                root = ET.fromstring(r.content)
+                for item in root.findall(".//item")[:limit]:
+                    title = (item.findtext("title") or "").strip()
+                    low = title.lower()
+                    if any(w in low for w in bull_words):
+                        sentiment = "BULLISH"
+                        bull_cnt += 1
+                    elif any(w in low for w in bear_words):
+                        sentiment = "BEARISH"
+                        bear_cnt += 1
+                    else:
+                        sentiment = "NEUTRAL"
+                    items.append({"title": title, "sentiment": sentiment, "source": "CryptoPanic RSS"})
+        except Exception as e:
+            return {"status": f"error: {str(e)[:80]}", "headlines": []}
+
+    overall = "BULLISH" if bull_cnt > bear_cnt else ("BEARISH" if bear_cnt > bull_cnt else "NEUTRAL")
+    return {
+        "status": "OK",
+        "overall_sentiment": overall,
+        "bullish_count": bull_cnt,
+        "bearish_count": bear_cnt,
+        "headlines": items,
+    }
+
+def fetch_multi_exchange_ccxt_pulse() -> Dict[str, Any]:
+    """Cross-check harga & funding rate BTC lintas bursa (Binance, Bybit, OKX) via CCXT."""
+    try:
+        import ccxt
+    except Exception as e:
+        return {"status": f"ccxt tidak tersedia: {e}"}
+
+    out: Dict[str, Any] = {"status": "OK", "exchanges": {}}
+    configs = [
+        ("binance", lambda: ccxt.binance({"enableRateLimit": True, "options": {"defaultType": "future"}}), "BTC/USDT:USDT"),
+        ("bybit", lambda: ccxt.bybit({"enableRateLimit": True, "options": {"defaultType": "linear"}}), "BTC/USDT:USDT"),
+        ("okx", lambda: ccxt.okx({"enableRateLimit": True, "options": {"defaultType": "swap"}}), "BTC/USDT:USDT"),
+    ]
+    prices = []
+    for name, factory, sym in configs:
+        try:
+            ex = factory()
+            ticker = ex.fetch_ticker(sym)
+            last_p = float(ticker.get("last") or 0.0)
+            fr_val = None
+            try:
+                fr = ex.fetch_funding_rate(sym)
+                if fr and fr.get("fundingRate") is not None:
+                    fr_val = round(float(fr["fundingRate"]) * 100, 5)
+            except Exception:
+                pass
+            if last_p > 0:
+                prices.append(last_p)
+            out["exchanges"][name] = {
+                "last": round(last_p, 2),
+                "funding_rate_pct": fr_val,
+            }
+        except Exception as e:
+            out["exchanges"][name] = {"error": str(e)[:60]}
+
+    if len(prices) >= 2:
+        out["cross_exchange_spread_usd"] = round(max(prices) - min(prices), 2)
+    return out
+
+def fetch_btc_whale_onchain_pulse(min_btc: float = 50.0, limit: int = 5) -> Dict[str, Any]:
+    """Memantau transaksi whale on-chain BTC (>= 50 BTC) di mempool publik."""
+    try:
+        r = requests.get("https://blockchain.info/unconfirmed-transactions?format=json", timeout=10)
+        if r.status_code != 200:
+            return {"status": f"HTTP {r.status_code}", "whales": []}
+        txs = r.json().get("txs") or []
+        whales = []
+        for tx in txs:
+            total_sat = sum(int(o.get("value", 0) or 0) for o in (tx.get("out") or []))
+            btc_val = total_sat / 1e8
+            if btc_val >= min_btc:
+                whales.append({
+                    "hash_short": str(tx.get("hash", ""))[:14] + "...",
+                    "amount_btc": round(btc_val, 2),
+                    "outputs": len(tx.get("out") or []),
+                })
+                if len(whales) >= limit:
+                    break
+        return {
+            "status": "OK",
+            "threshold_btc": min_btc,
+            "detected_count": len(whales),
+            "whales": whales,
+        }
+    except Exception as e:
+        return {"status": f"error: {str(e)[:80]}", "whales": []}
+
+def extract_clean_article(url: str, max_chars: int = 2500) -> str:
+    """Ekstrak isi bersih artikel berita bebas iklan menggunakan trafilatura."""
+    try:
+        import trafilatura
+        downloaded = trafilatura.fetch_url(url)
+        if not downloaded:
+            return ""
+        text = trafilatura.extract(downloaded, include_comments=False, include_tables=True) or ""
+        return text.strip()[:max_chars]
+    except Exception:
+        return ""
+
+def collect_crypto_etf_whale_bundle(force_refresh: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    if not force_refresh and _CACHE["bundle"] and (now - _CACHE["ts"]) < CACHE_TTL_SEC:
+        return _CACHE["bundle"]
+
+    bundle = {
+        "btc_spot_etf_flow": fetch_btc_spot_etf_flow(),
+        "cryptopanic_sentiment": fetch_cryptopanic_sentiment(limit=5),
+        "ccxt_multi_exchange": fetch_multi_exchange_ccxt_pulse(),
+        "btc_onchain_whales": fetch_btc_whale_onchain_pulse(min_btc=50.0, limit=5),
+    }
+    _CACHE["ts"] = now
+    _CACHE["bundle"] = bundle
+    return bundle
+
+def format_etf_whale_report(bundle: Dict[str, Any]) -> str:
+    etf = bundle.get("btc_spot_etf_flow") or {}
+    cp = bundle.get("cryptopanic_sentiment") or {}
+    cx = bundle.get("ccxt_multi_exchange") or {}
+    wh = bundle.get("btc_onchain_whales") or {}
+
+    lines = ["📊 LAPORAN ETF BITCOIN SPOT, SENTIMEN & WHALE RADAR:\n"]
+
+    lines.append("1️⃣ Farside BTC Spot ETF Flow (US$m):")
+    rows = etf.get("recent_table_rows") or []
+    if rows:
+        for r in rows[-4:]:
+            lines.append(f"• {r[:110]}")
+    else:
+        lines.append(f"• Status: {etf.get('status', 'N/A')}")
+
+    lines.append(f"\n2️⃣ CryptoPanic Sentiment ({cp.get('overall_sentiment', 'N/A')} | Bull:{cp.get('bullish_count',0)} Bear:{cp.get('bearish_count',0)}):")
+    for h in (cp.get("headlines") or [])[:4]:
+        lines.append(f"• [{h.get('sentiment')}] {h.get('title')}")
+
+    lines.append(f"\n3️⃣ Cross-Exchange BTC Funding & Spread (Spread: ${cx.get('cross_exchange_spread_usd', 'N/A')}):")
+    for ex_name, info in (cx.get("exchanges") or {}).items():
+        if "last" in info:
+            lines.append(f"• {ex_name.upper()}: ${info['last']:,.2f} | Funding: {info.get('funding_rate_pct')}%")
+        else:
+            lines.append(f"• {ex_name.upper()}: {info.get('error', 'N/A')}")
+
+    lines.append(f"\n4️⃣ On-Chain Whale Mempool (>= {wh.get('threshold_btc', 50)} BTC):")
+    w_list = wh.get("whales") or []
+    if w_list:
+        for w in w_list[:4]:
+            lines.append(f"• {w['amount_btc']} BTC (tx {w['hash_short']})")
+    else:
+        lines.append("• Belum ada transfer >= 50 BTC di batch mempool saat ini.")
+
+    return "\n".join(lines)
+
+if __name__ == "__main__":
+    import json
+    print(json.dumps(collect_crypto_etf_whale_bundle(force_refresh=True), indent=2, default=str))

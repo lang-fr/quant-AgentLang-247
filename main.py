@@ -1,3 +1,10 @@
+try:
+    import crypto_etf_whale_intel
+except Exception as _cew_err:
+    crypto_etf_whale_intel = None
+    print(f'[WARN] crypto_etf_whale_intel belum aktif: {_cew_err}')
+import vision_chart
+import auto_audit_scheduler
 import re
 import web_intel_engine
 import super_macro_radar
@@ -558,23 +565,25 @@ def sanitize_and_enrich_setup_with_risk_engine(
         st["risk_summary"] = "NO TRADE / WAIT (Menunggu Struktur & Liquidity Sweep Valid)"
         return st
 
+    is_xau_sym = "XAU" in symbol.upper()
     if "SCALP" in horizon_title.upper():
-        max_sl_pct = 0.0045 if symbol == "XAUUSD" else 0.0080
+        min_dist = 4.0 if is_xau_sym else round(entry_ref * 0.0035, 2)
+        max_dist = 6.0 if is_xau_sym else round(entry_ref * 0.0065, 2)
     elif "INTRADAY" in horizon_title.upper():
-        max_sl_pct = 0.0110 if symbol == "XAUUSD" else 0.0180
+        min_dist = 6.0 if is_xau_sym else round(entry_ref * 0.0065, 2)
+        max_dist = 9.0 if is_xau_sym else round(entry_ref * 0.0120, 2)
     else:
-        max_sl_pct = 0.0220 if symbol == "XAUUSD" else 0.0380
+        min_dist = 15.0 if is_xau_sym else round(entry_ref * 0.0150, 2)
+        max_dist = 30.0 if is_xau_sym else round(entry_ref * 0.0280, 2)
 
     vol_regime = garch_info.get("volatility_regime", "NORMAL_VOLATILITY")
     size_multiplier = 0.65 if vol_regime == "EXTREME_VOLATILITY_REDUCE_SIZE" else 1.0
 
     sl_dist = abs(entry_ref - sl_raw)
-    max_dist = entry_ref * max_sl_pct
-    min_dist = entry_ref * 0.0012
 
     sl_corrected = False
     if sl_dist > max_dist or sl_dist < min_dist:
-        sl_dist = round(max_dist * 0.85, 2)
+        sl_dist = round(max(min_dist, min(sl_dist, max_dist)), 2)
         sl_corrected = True
         if "SELL" in direction:
             new_sl = round(entry_ref + sl_dist, 2)
@@ -1360,6 +1369,7 @@ def build_enriched_chat_query(user_text: str) -> str:
         blackout, active_ev = feeds.check_usd_news_blackout()
         headlines = [h["title"] for h in feeds.fetch_realtime_breaking_news(limit=4)]
         context_block = {
+            "crypto_etf_whale_intel": (crypto_etf_whale_intel.collect_crypto_etf_whale_bundle() if crypto_etf_whale_intel else {}),
             "macro_calendar_liquidity": (
                 MacroCalendarLiquidityHub().collect_full_macro_liquidity_bundle()
                 if MacroCalendarLiquidityHub
@@ -1447,7 +1457,11 @@ def process_callback_query(cb: dict):
             send_telegram(f"⚠️ Setup #{sid} ({horizon_code}) belum memiliki Entry/SL valid (status WAIT).")
             return
 
-        res = exec_engine.execute_horizon_setup(record["symbol"], horizon_code, chosen_setup)
+        try:
+            res = exec_engine.execute_horizon_setup(record["symbol"], horizon_code, chosen_setup)
+        except Exception as exec_err:
+            send_telegram(f"❌ GAGAL EKSEKUSI {horizon_code} — {record['symbol']} (Setup #{sid}):\n{exec_err}")
+            return
         update_setup_status(sid, f"APPROVED_{horizon_code}")
         record_sop_session_entry(record["symbol"], horizon_code)
         live_px = float(record["bundle"].get("live_price", 0.0))
@@ -1479,6 +1493,381 @@ def process_callback_query(cb: dict):
         )
 
 
+
+CAL_13_CCY = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
+
+def _fetch_ff_calendar_cached() -> list:
+    """Ambil kalender ekonomi mingguan dengan cache lokal 20 menit & fallback anti-429."""
+    import json as _json
+    import time as _time
+    import requests as _req
+    cache_file = Path("/root/quant-AgentLang-247/_archive/ff_calendar_cache.json")
+    now_ts = _time.time()
+    cached_data = []
+    if cache_file.exists():
+        try:
+            payload = _json.loads(cache_file.read_text(encoding="utf-8"))
+            cached_data = payload.get("events", [])
+            if cached_data and (now_ts - float(payload.get("ts", 0))) < 1200:
+                return cached_data
+        except Exception:
+            pass
+    try:
+        r = _req.get(
+            "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+            timeout=8,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, list) and data:
+            cache_file.write_text(_json.dumps({"ts": now_ts, "events": data}), encoding="utf-8")
+            return data
+    except Exception:
+        pass
+    return cached_data
+
+def _format_bintang3_calendar_13(limit: int = 15) -> str:
+    """Susun tabel kalender ekonomi lintas 13 negara/mata uang hari ini (High & Medium Impact)."""
+    import datetime as _dt
+    import pytz as _pytz
+    _wib = _pytz.timezone("Asia/Jakarta")
+    _now_wib = _dt.datetime.now(_wib)
+    _today_str = _now_wib.strftime("%Y-%m-%d")
+    events = _fetch_ff_calendar_cached()
+    rows = []
+    for ev in events:
+        _ccy = str(ev.get("country", "")).upper().strip()
+        _imp = str(ev.get("impact", "")).strip()
+        _title = str(ev.get("title", "")).strip()
+        _date_raw = str(ev.get("date", "")).strip()
+        if _imp not in ("High", "Medium") or _ccy not in CAL_13_CCY or not _title or not _date_raw:
+            continue
+        try:
+            _dt_wib = _dt.datetime.fromisoformat(_date_raw).astimezone(_wib)
+            _ymd = _dt_wib.strftime("%Y-%m-%d")
+            _hm = _dt_wib.strftime("%H:%M")
+        except Exception:
+            _ymd = _date_raw[:10]
+            _hm = _date_raw
+        if _ymd == _today_str:
+            _star = "⭐⭐⭐" if _imp == "High" else "⭐⭐"
+            _act = str(ev.get("actual") or "-").strip() or "-"
+            _fct = str(ev.get("forecast") or "-").strip() or "-"
+            _prv = str(ev.get("previous") or "-").strip() or "-"
+            rows.append((_imp != "High", _hm, f"| {_hm} WIB | {_ccy} | {_star} | {_title} | {_act} | {_fct} | {_prv} |"))
+    if not rows:
+        return f"📅 Kalender Ekonomi Lintas Negara ({_today_str} WIB): Belum ada rilis High/Medium terjadwal atau feed sedang sinkronisasi."
+    rows.sort(key=lambda x: (x[0], x[1]))
+    table_lines = [
+        f"📅 Kalender Ekonomi Lintas 13 Negara/Mata Uang ({_today_str} WIB):",
+        "| Waktu | CCY | Imp | Event | Actual | Forecast | Previous |",
+        "|---|---|---|---|---|---|---|",
+    ] + [r[2] for r in rows[:limit]]
+    return "\n".join(table_lines)
+
+def _build_local_chat_fallback(user_q: str) -> str:
+    """Fallback jawaban lengkap dengan kalender ekonomi lintas negara saat LLM terkena rate limit."""
+    parts_out = ["⚡ Mode Data Lokal (LLM Rate-Limited / Fallback Aktif)"]
+
+    try:
+        cal_txt = _format_bintang3_calendar_13(limit=15)
+        if cal_txt:
+            parts_out.append(cal_txt)
+    except Exception:
+        pass
+
+    try:
+        cache_sum = str((globals().get("LATEST_CONTEXT_CACHE") or {}).get("summary", "") or "").strip()
+        if cache_sum:
+            parts_out.append(f"• Ringkasan Scanner Terakhir:\n{cache_sum[:1100]}")
+    except Exception:
+        pass
+
+    try:
+        f_obj = globals().get("feeds")
+        if f_obj is not None:
+            if hasattr(f_obj, "check_usd_news_blackout"):
+                blk, evs = f_obj.check_usd_news_blackout()
+                parts_out.append(f"• Rem Darurat News USD (±45m): {'AKTIF' if blk else 'Tidak Aktif'} | Events: {str(evs)[:300]}")
+            if hasattr(f_obj, "fetch_realtime_breaking_news"):
+                hls = f_obj.fetch_realtime_breaking_news(limit=4) or []
+                if hls:
+                    hl_txt = "\n".join(
+                        f"  - [{h.get('source', '-')}] {h.get('title', str(h))[:130]}"
+                        if isinstance(h, dict)
+                        else f"  - {str(h)[:140]}"
+                        for h in hls[:4]
+                    )
+                    parts_out.append(f"• Breaking News Terbaru:\n{hl_txt}")
+    except Exception:
+        pass
+
+    return "\n\n".join(parts_out)
+
+def _get_live_broker_prices_header() -> str:
+    """Ambil harga live presisi XAUUSD:OANDA, BTCUSDT, dan DXY langsung dari InstitutionalMarketFeeds."""
+    lines = []
+    f_obj = globals().get("feeds")
+
+    # 1. Harga Live XAUUSD:OANDA langsung dari feeds & fusion module
+    xau_ok = False
+    if f_obj is not None:
+        if hasattr(f_obj, "get_live_price_with_meta"):
+            try:
+                xm = f_obj.get_live_price_with_meta("XAUUSD") or {}
+                xp = float(xm.get("price") or xm.get("last") or 0)
+                if xp > 0:
+                    xsrc = xm.get("source") or "OANDA"
+                    lines.append(f"- XAUUSD ({xsrc} Live): ${xp:,.2f}")
+                    xau_ok = True
+            except Exception:
+                pass
+        if (not xau_ok) and hasattr(f_obj, "get_oanda_xauusd_live"):
+            try:
+                xp = float(f_obj.get_oanda_xauusd_live() or 0)
+                if xp > 0:
+                    lines.append(f"- XAUUSD (OANDA Live): ${xp:,.2f}")
+                    xau_ok = True
+            except Exception:
+                pass
+
+    if not xau_ok:
+        try:
+            otf = globals().get("oanda_tradexyz_fusion")
+            if otf is not None and hasattr(otf, "fetch_oanda_xauusd_tv"):
+                od = otf.fetch_oanda_xauusd_tv() or {}
+                xp = float(od.get("price") or od.get("oanda_price") or 0)
+                if xp > 0:
+                    lines.append(f"- XAUUSD (OANDA TV Live): ${xp:,.2f}")
+                    xau_ok = True
+        except Exception:
+            pass
+
+    # 2. Harga Live BTCUSDT langsung dari feeds (dengan fallback Binance Spot)
+    btc_ok = False
+    if f_obj is not None and hasattr(f_obj, "get_live_price_with_meta"):
+        try:
+            bm = f_obj.get_live_price_with_meta("BTCUSDT") or {}
+            bp = float(bm.get("price") or bm.get("last") or 0)
+            if bp > 0:
+                bsrc = bm.get("source") or "Feeds"
+                lines.append(f"- BTCUSDT ({bsrc} Live): ${bp:,.2f}")
+                btc_ok = True
+        except Exception:
+            pass
+
+    if not btc_ok:
+        try:
+            import requests as _req
+            rb = _req.get("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT", timeout=4)
+            if rb.status_code == 200:
+                bp = float(rb.json().get("price") or 0)
+                if bp > 0:
+                    lines.append(f"- BTCUSDT (Binance Spot Live): ${bp:,.2f}")
+                    btc_ok = True
+        except Exception:
+            pass
+
+    # 3. DXY Dollar Index Live dari feeds
+    if f_obj is not None and hasattr(f_obj, "get_live_price_with_meta"):
+        try:
+            dm = f_obj.get_live_price_with_meta("DXY") or {}
+            dp = float(dm.get("price") or dm.get("last") or 0)
+            if dp > 0:
+                lines.append(f"- DXY Dollar Index (Live): {dp:.2f}")
+        except Exception:
+            pass
+
+    if not lines:
+        return "[HARGA_LIVE_REALTIME]: Feed broker sedang sinkronisasi (DILARANG mengutip harga dari artikel berita)."
+    return "[HARGA_LIVE_REALTIME] (WAJIB pakai angka presisi broker/exchange ini, DILARANG ambil harga dari artikel berita):\n" + "\n".join(lines)
+
+
+def _fetch_precision_calendar_13() -> str:
+    """Scraper & merger kalender ekonomi 13 negara (3 lapis: FF JSON + Hub + Macro Web Search)."""
+    import datetime as _dt
+    import pytz as _pytz
+    import requests as _req
+
+    wib = _pytz.timezone("Asia/Jakarta")
+    now_wib = _dt.datetime.now(wib)
+    today_ymd = now_wib.strftime("%Y-%m-%d")
+    tomorrow_ymd = (now_wib + _dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    today_en = now_wib.strftime("%B %d %Y")
+    ccy_set = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
+
+    items = []
+    seen = set()
+    browser_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json,text/plain,*/*",
+    }
+
+    # Lapis 1: ForexFactory Weekly JSON dengan header browser
+    try:
+        r = _req.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers=browser_headers, timeout=8)
+        if r.status_code == 200:
+            for ev in r.json():
+                ccy = str(ev.get("country", "")).upper().strip()
+                imp = str(ev.get("impact", "")).strip()
+                title = str(ev.get("title", "")).strip()
+                raw_d = str(ev.get("date", "")).strip()
+                if ccy not in ccy_set or imp not in ("High", "Medium") or not title or not raw_d:
+                    continue
+                try:
+                    dt_w = _dt.datetime.fromisoformat(raw_d).astimezone(wib)
+                    ymd = dt_w.strftime("%Y-%m-%d")
+                    hm = dt_w.strftime("%d %b %H:%M WIB")
+                except Exception:
+                    ymd = raw_d[:10]
+                    hm = raw_d
+                if ymd in (today_ymd, tomorrow_ymd):
+                    key = f"{ymd}_{ccy}_{title.lower()}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    act = str(ev.get("actual") or "").strip() or "Belum rilis"
+                    fct = str(ev.get("forecast") or "").strip() or "-"
+                    prv = str(ev.get("previous") or "").strip() or "-"
+                    stars = "⭐⭐⭐" if imp == "High" else "⭐⭐"
+                    items.append((imp == "High", ymd, hm, ccy, stars, title, act, fct, prv))
+    except Exception:
+        pass
+
+    # Lapis 2: MacroCalendarLiquidityHub internal
+    try:
+        uh = globals().get("unified_hub")
+        cal_hub = getattr(uh, "calendar_hub", None) if uh is not None else None
+        if cal_hub is not None and hasattr(cal_hub, "get_economic_calendar_today"):
+            for ev in cal_hub.get_economic_calendar_today(limit=20) or []:
+                ccy = str(ev.get("currency", "")).upper().strip()
+                imp = str(ev.get("impact", "")).strip()
+                title = str(ev.get("event", "")).strip()
+                tw = str(ev.get("time_wib", "")).strip()
+                if ccy not in ccy_set or not title:
+                    continue
+                key = f"{tw[:10]}_{ccy}_{title.lower()}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                act = str(ev.get("actual") or "-").strip()
+                if act in ("", "-"):
+                    act = "Belum rilis"
+                fct = str(ev.get("forecast") or "-").strip() or "-"
+                prv = str(ev.get("previous") or "-").strip() or "-"
+                stars = "⭐⭐⭐" if imp == "High" else "⭐⭐"
+                items.append((imp == "High", tw[:10], tw, ccy, stars, title, act, fct, prv))
+    except Exception:
+        pass
+
+    if items:
+        items.sort(key=lambda x: (not x[0], x[1], x[2]))
+        out = []
+        for _, _, hm, ccy, stars, title, act, fct, prv in items[:14]:
+            out.append(f"- [{hm}] {ccy} {stars} | {title} | Actual: {act} | Forecast: {fct} | Previous: {prv}")
+        return "[KALENDER_PRESISI_13_CCY] atau [KALENDER_MAKRO_LIVE]:\n" + "\n".join(out)
+
+    # Lapis 3: Fallback otomatis dari Macro Context + Search Makro Bahasa Inggris
+    macro_lines = []
+    try:
+        wie = globals().get("web_intel_engine")
+        if wie is not None and hasattr(wie, "get_macro_and_calendar_context"):
+            mc = wie.get_macro_and_calendar_context() or {}
+            mc_s = str(mc)[:900]
+            if mc_s and mc_s != "{}":
+                macro_lines.append(f"- [Macro Context]: {mc_s}")
+        if wie is not None and hasattr(wie, "search_live_internet"):
+            cal_hits = wie.search_live_internet(
+                f"economic calendar high impact {today_en} CPI FOMC rate decision forecast previous actual",
+                max_items=6,
+            ) or []
+            for h in cal_hits[:6]:
+                if isinstance(h, dict):
+                    t = str(h.get("title") or "")[:130]
+                    sn = str(h.get("snippet") or h.get("summary") or "")[:180]
+                    macro_lines.append(f"- {t}: {sn}")
+                else:
+                    macro_lines.append(f"- {str(h)[:200]}")
+    except Exception:
+        pass
+
+    if macro_lines:
+        return "[KALENDER_MAKRO_LIVE] (Ekstrak event ⭐⭐⭐, jam WIB, Actual, Forecast, dan Previous dari data rilis ini):\n" + "\n".join(macro_lines)
+    return "[KALENDER_MAKRO_LIVE]: Gunakan hasil [LIVE_WEB_SEARCH] dan [BREAKING_NEWS_FEEDS] untuk merangkum rilis makro hari ini."
+
+
+def _build_compact_omni_context(user_q: str) -> str:
+    """Susun konteks deterministik presisi tinggi: Waktu -> Harga OANDA/BTC -> Kalender -> Sistem -> Search."""
+    import datetime as _dt
+    import pytz as _pytz
+    _wib_now = _dt.datetime.now(_pytz.timezone("Asia/Jakarta"))
+    _today_en = _wib_now.strftime("%B %d %Y")
+
+    blocks = [
+        f"[WAKTU_SISTEM_AKTUAL]: {_wib_now.strftime('%A, %d %B %Y %H:%M WIB')} (Tahun 2026 adalah WAKTU SEKARANG / REAL-TIME)",
+        _get_live_broker_prices_header(),
+        _fetch_precision_calendar_13(),
+    ]
+
+    try:
+        if "collect_live_system_api_bundle" in globals():
+            sb = collect_live_system_api_bundle(user_q) or {}
+            sb_txt = json.dumps(sb, default=str)[:1200]
+            if sb_txt and sb_txt != "{}":
+                blocks.append(f"[DATA_SISTEM_INTERNAL]:\n{sb_txt}")
+    except Exception:
+        pass
+
+    try:
+        f_obj = globals().get("feeds")
+        if f_obj is not None and hasattr(f_obj, "fetch_realtime_breaking_news"):
+            hls = f_obj.fetch_realtime_breaking_news(limit=5) or []
+            if hls:
+                hl_lines = [
+                    f"- {h.get('source','')}: {h.get('title','')} ({h.get('published','')})"
+                    if isinstance(h, dict) else f"- {str(h)[:160]}"
+                    for h in hls[:5]
+                ]
+                blocks.append("[BREAKING_NEWS_FEEDS]:\n" + "\n".join(hl_lines))
+    except Exception:
+        pass
+
+    try:
+        wie = globals().get("web_intel_engine")
+        if wie is not None and hasattr(wie, "search_live_internet"):
+            q_low = user_q.lower()
+            if any(k in q_low for k in ("kalender", "calendar", "calender", "news", "berita", "xau", "btc", "cpi", "fomc")):
+                search_q = f"XAUUSD gold BTCUSDT bitcoin macro news economic calendar {_today_en}"
+            else:
+                search_q = f"{user_q} {_today_en}"
+            hits = wie.search_live_internet(search_q, max_items=6) or []
+            if hits:
+                lines = []
+                for h in hits[:6]:
+                    if isinstance(h, dict):
+                        t = str(h.get("title") or h.get("headline") or "")[:130]
+                        s = str(h.get("source") or h.get("publisher") or "")[:35]
+                        sn = str(h.get("snippet") or h.get("summary") or "")[:170]
+                        lines.append(f"- [{s}] {t}: {sn}")
+                    else:
+                        lines.append(f"- {str(h)[:200]}")
+                blocks.append("[LIVE_WEB_SEARCH]:\n" + "\n".join(lines))
+    except Exception:
+        pass
+
+    try:
+        if get_agent_brain is not None:
+            br = get_agent_brain()
+            b_ctx = br.build_brain_context(user_q)
+            if b_ctx:
+                blocks.append(b_ctx)
+    except Exception:
+        pass
+
+    return "\n\n".join(blocks)[:7800]
+
+
 def telegram_polling_loop():
     if not TELEGRAM_BOT_TOKEN:
         print("TELEGRAM_BOT_TOKEN kosong, listener tidak dijalankan.")
@@ -1508,6 +1897,19 @@ def telegram_polling_loop():
                     continue
 
                 msg = item.get("message", {})
+                if isinstance(msg, dict) and msg.get('photo'):
+                    _p_cid = str(msg.get('chat', {}).get('id', ''))
+                    if not TELEGRAM_CHAT_ID or _p_cid == TELEGRAM_CHAT_ID:
+                        _f_id = msg['photo'][-1].get('file_id', '')
+                        _cap = (msg.get('caption') or '').strip()
+                        if _f_id:
+                            send_telegram('👁️ Membaca screenshot chart dengan Gemini Vision + data pasar live...')
+                            def _run_vision(fid=_f_id, c=_cap):
+                                live_sum = str((globals().get('LATEST_CONTEXT_CACHE') or {}).get('summary', ''))
+                                ans = vision_chart.analyze_telegram_chart(TELEGRAM_BOT_TOKEN, fid, c, live_sum)
+                                send_telegram(ans)
+                            threading.Thread(target=_run_vision, daemon=True).start()
+                    continue
                 text = msg.get("text", "").strip()
                 chat_id = str(msg.get("chat", {}).get("id", ""))
                 if not text or (TELEGRAM_CHAT_ID and chat_id != TELEGRAM_CHAT_ID):
@@ -1554,6 +1956,12 @@ def telegram_polling_loop():
                     )
                 elif low == "/status_api":
                     threading.Thread(target=handle_status_api, daemon=True).start()
+                elif low in ("/etf", "/whale"):
+                    if crypto_etf_whale_intel is None:
+                        send_telegram("Modul crypto_etf_whale_intel belum aktif.")
+                    else:
+                        send_telegram("⏳ Mengambil data Farside BTC Spot ETF, CryptoPanic, CCXT Funding & Whale...")
+                        threading.Thread(target=lambda: send_telegram(crypto_etf_whale_intel.format_etf_whale_report(crypto_etf_whale_intel.collect_crypto_etf_whale_bundle(force_refresh=True))), daemon=True).start()
                 elif low == "/news":
                     threading.Thread(target=handle_breaking_news, daemon=True).start()
                 elif low.startswith("/pantau_pidato"):
@@ -1585,12 +1993,77 @@ def telegram_polling_loop():
                         for k, v in TRADING_SKILLS.items()
                     )
                     send_telegram(f"📚 5 PLAYBOOK TRADING_SKILLS AKTIF:\n\n{skills_txt}")
+                elif low.startswith("/ingat "):
+                    note_txt = text[7:].strip()
+                    if get_agent_brain is not None and note_txt:
+                        br = get_agent_brain()
+                        br.memory.remember(
+                            topic=f"Catatan Trader ({datetime.datetime.now(WIB).strftime('%d %b %H:%M')})",
+                            content=note_txt,
+                            category="TRADER_HABIT",
+                            symbol="XAUUSD,BTCUSDT",
+                            credibility_score=100,
+                        )
+                        send_telegram(f"🧠 Tersimpan ke Memori Jangka Panjang AgentLang:\n• {note_txt}")
+                    else:
+                        send_telegram("Format: /ingat [aturan atau kebiasaan trading kamu]")
+                elif low in ("/rotasi", "/rotation"):
+                    if get_agent_brain is not None:
+                        br = get_agent_brain()
+                        rot = br.rotation.scan_rotation()
+                        verdicts = "\n".join(f"• {v}" for v in rot.get("rotation_verdict", []))
+                        st = rot.get("stablecoin_flow", {})
+                        cd = rot.get("crypto_dominance", {})
+                        tf = rot.get("tradfi_macro", {})
+                        msg_rot = (
+                            f"🌐 GLOBAL CAPITAL & LIQUIDITY ROTATION ({rot.get('timestamp_wib','')})\n\n"
+                            f"1. Arah Perpindahan Uang:\n{verdicts}\n\n"
+                            f"2. Arus Stablecoin 7D: {st.get('net_flow_7d_usd_b', 'N/A')}B USD ({st.get('regime', 'N/A')})\n"
+                            f"3. Dominasi Kripto: BTC.D {cd.get('btc_d_pct', 'N/A')}% | USDT.D {cd.get('usdt_d_pct', 'N/A')}%\n"
+                            f"4. Makro TradFi: DXY {tf.get('DXY',{}).get('price','N/A')} ({tf.get('DXY',{}).get('chg_pct','0')}%) | "
+                            f"US10Y {tf.get('US10Y',{}).get('price','N/A')} | VIX {tf.get('VIX',{}).get('price','N/A')}"
+                        )
+                        send_telegram(msg_rot)
+                    else:
+                        send_telegram("Modul agent_brain.py belum aktif.")
+                elif low == "/brain":
+                    if get_agent_brain is not None:
+                        br = get_agent_brain()
+                        mems = br.memory.recall("", limit=5)
+                        m_txt = "\n".join(f"• [{m['category']}] {m['topic']}: {m['content'][:120]}..." for m in mems)
+                        send_telegram(f"🧠 STATUS OTAK AGENTLANG (TAHAP 1 AKTIF)\n\nMemori Tersimpan Terbaru:\n{m_txt}")
+                    else:
+                        send_telegram("Modul agent_brain.py belum aktif.")
+                elif low in ("/reset", "/clear", "reset chat"):
+                    CHAT_HISTORY.clear()
+                    send_telegram("🧹 Memori obrolan (CHAT_HISTORY) sudah di-reset bersih, Bos! Silakan lanjut tanya.")
                 elif low == "/auto_on":
                     globals()["AUTO_EXECUTE_ENABLED"] = True
-                    send_telegram("⚡ AUTO-EXECUTE 24/7 DIAKTIFKAN. Setup yang lolos filter >= 75, kuota sesi, & sidang 4-Agen akan langsung dieksekusi.")
+                    try:
+                        ep = Path("/root/quant-AgentLang-247/.env")
+                        txt = ep.read_text()
+                        if "AUTO_EXECUTE_ENABLED=" in txt:
+                            txt = "\n".join("AUTO_EXECUTE_ENABLED=true" if ln.startswith("AUTO_EXECUTE_ENABLED=") else ln for ln in txt.splitlines()) + "\n"
+                        else:
+                            txt = txt.rstrip() + "\nAUTO_EXECUTE_ENABLED=true\n"
+                        ep.write_text(txt)
+                    except Exception:
+                        pass
+                    send_telegram("⚡ AUTO-EXECUTE 24/7 DIAKTIFKAN & TERSIMPAN. Setup yang lolos skor >= 75/100 akan dieksekusi otomatis.")
                 elif low == "/auto_off":
                     globals()["AUTO_EXECUTE_ENABLED"] = False
-                    send_telegram("🛑 AUTO-EXECUTE DIMATIKAN. Mode berubah ke Semi-Otomatis (menunggu klik tombol Approve).")
+                    try:
+                        ep = Path("/root/quant-AgentLang-247/.env")
+                        txt = ep.read_text()
+                        if "AUTO_EXECUTE_ENABLED=" in txt:
+                            txt = "\n".join("AUTO_EXECUTE_ENABLED=false" if ln.startswith("AUTO_EXECUTE_ENABLED=") else ln for ln in txt.splitlines()) + "\n"
+                        else:
+                            txt = txt.rstrip() + "\nAUTO_EXECUTE_ENABLED=false\n"
+                        ep.write_text(txt)
+                    except Exception:
+                        pass
+                    send_telegram("🛑 AUTO-EXECUTE DIMATIKAN & TERSIMPAN. Mode berubah ke Semi-Otomatis (menunggu klik tombol Approve).")
+
                 elif low == "/audit":
                     if outcome_verifier is not None:
                         summary_audit = outcome_verifier.verify_all_pending_and_approved()
@@ -1617,7 +2090,9 @@ def telegram_polling_loop():
                 else:
                     def reply_chat(q=text):
                         try:
-                            hist_lines = [f"{m['role']}: {m['text']}" for m in CHAT_HISTORY[-6:]]
+                            if any(w in str(m.get("text", "")).lower() for w in ("glitch", "feed jadwalnya kosong", "tidak ada event ekonomi spesifik")):
+                                CHAT_HISTORY.clear()
+                            hist_lines = [f"{m['role']}: {m['text']}" for m in CHAT_HISTORY[-4:]]
                             hist_block = "\n".join(hist_lines) if hist_lines else "(Awal obrolan)"
                             clean_q = re.sub(r"[^a-z0-9\s]", "", q.lower()).strip()
                             words = clean_q.split()
@@ -1670,23 +2145,29 @@ def telegram_polling_loop():
                                     deep=True, verified_context=setup_prompt
                                 )
                             else:
-                                intel_7 = web_intel_engine.collect_7_sources_intel(q)
+                                omni_ctx = _build_compact_omni_context(q)
                                 gen_prompt = (
                                     f"RIWAYAT OBROLAN:\n{hist_block}\n\n"
                                     f"PERTANYAAN USER: {q}\n\n"
                                     "INSTRUKSI WAJIB:\n"
-                                    "- Jawab langsung & tuntas memakai data aktual dari [INTEL_7_SUMBER_&_GOOGLE] di bawah.\n"
-                                    "- Bintang dampak kalender ekonomi HANYA 1 sampai 3 (⭐, ⭐⭐, ⭐⭐⭐) — DILARANG BINTANG 4 ATAU 5!\n"
-                                    "- Pakai gaya Feynman yang jernih dan analogi sehari-hari yang cerdas agar gampang dicerna & bikin user makin pinter.\n\n"
-                                    f"[INTEL_7_SUMBER_&_GOOGLE]:\n{json.dumps(intel_7, default=str)}"
+                                    "- PERHATIKAN [WAKTU_SISTEM_AKTUAL] di bawah: hari ini benar-benar tahun 2026 (REAL-TIME). JANGAN PERNAH menganggap tahun 2026 sebagai glitch, masa depan, atau salah tahun!\n"
+                                    "- Jawab bebas, langsung, & tuntas dengan menggabungkan [DATA_SISTEM_INTERNAL], [BREAKING_NEWS_FEEDS], [LIVE_WEB_SEARCH], [INTEL_7_SUMBER], dan Google Search grounding.\n"
+                                    "- ATURAN FORMAT TELEGRAM WAJIB: JANGAN gunakan tabel Markdown (|---|) karena pecah di layar HP, dan JANGAN gunakan simbol < atau > karena terhapus filter HTML (tulis kata 'lebih tinggi dari' atau 'lebih rendah dari'). Gunakan daftar bernomor per event yang rapi.\n"
+                                    "- WAJIB pakai angka harga dari [HARGA_LIVE_REALTIME] di baris teratas; DILARANG mengambil angka harga dari artikel berita.\n"
+                                    "- WAJIB ambil jadwal, Actual, Forecast, dan Previous langsung dari [KALENDER_PRESISI_13_CCY] atau [KALENDER_MAKRO_LIVE] tanpa mengarang atau mengosongkan angka yang sudah ada di sana.\n"
+                                    "- JANGAN sebut kata 'glitch' atau meragukan tahun 2026; langsung sajikan analisis presisi.\n"
+                                    "- Jelaskan korelasi dampak secara realistis: penguatan USD/yield menekan XAUUSD & BTCUSDT, pelemahan USD memberi ruang rebound.\n"
+                                    "- Rangkum dengan gaya Feynman yang ringkas, jernih, dan tuntas.\n\n"
+                                    f"{omni_ctx}"
                                 )
                                 ai_txt = ai_router.generate(
                                     prompt=gen_prompt, system_instruction=AGENTLANG_PERSONA_PROMPT,
-                                    prefer_deep_reasoning=True, role="analysis", use_web_search=True
+                                    prefer_deep_reasoning=False, role="analysis", use_web_search=True
                                 )
-                                ai_eng = getattr(ai_router, "analysis_engine", "AgentLang 7-Source Intel")
-                            if not ai_txt or not str(ai_txt).strip():
-                                ai_txt = "Sinyal koneksi sempat padet sesaat Bro, coba kirim ulang sekali lagi ya!"
+                                ai_eng = getattr(ai_router, "analysis_engine", "AgentLang Omni Search")
+                            if (not ai_txt) or (not str(ai_txt).strip()) or ("gangguan koneksi" in str(ai_txt).lower()) or ("rate limit" in str(ai_txt).lower()):
+                                ai_txt = _build_local_chat_fallback(q)
+                                ai_eng = "Local Fallback Cache"
                             CHAT_HISTORY.append({"role": "User", "text": q})
                             CHAT_HISTORY.append({"role": "AgentLang", "text": str(ai_txt)[:600]})
                             if len(CHAT_HISTORY) > 8:
@@ -1694,13 +2175,32 @@ def telegram_polling_loop():
                             send_telegram(f"{ai_txt}\n\n[AgentLang | {ai_eng}]")
                         except Exception as _ce:
                             print(f"[CHAT ERR] {_ce}")
-                            send_telegram("Ada gangguan koneksi sesaat Bro, coba kirim ulang ya!")
+                            try:
+                                _fb = _build_local_chat_fallback(q)
+                                send_telegram(f"{_fb}\n\n[AgentLang | Local Fallback Cache]")
+                            except Exception:
+                                send_telegram("Ada gangguan koneksi sesaat Bro, coba kirim ulang ya!")
                     threading.Thread(target=reply_chat, daemon=True).start()
 
         except Exception as e:
             print("Polling error:", e)
             session = requests.Session()
             time.sleep(5)
+
+
+
+def auto_bep_watcher_loop():
+    while True:
+        try:
+            eng = globals().get("exec_engine")
+            if eng is not None:
+                if hasattr(eng, "monitor_and_apply_auto_bep"):
+                    eng.monitor_and_apply_auto_bep(notify_fn=send_telegram)
+                if hasattr(eng, "cleanup_stale_pending_orders"):
+                    eng.cleanup_stale_pending_orders(notify_fn=send_telegram)
+        except Exception as _bep_e:
+            print("[AUTO-BEP LOOP ERR]", _bep_e)
+        time.sleep(15)
 
 
 def scheduled_loop():
@@ -1773,5 +2273,7 @@ if __name__ == "__main__":
         )
         start_web_bridge_in_background()
         threading.Thread(target=scheduled_loop, daemon=True).start()
+        threading.Thread(target=auto_bep_watcher_loop, daemon=True).start()
         threading.Thread(target=super_macro_radar.run_super_macro_radar_loop, args=(feeds, ai_router, send_telegram, lambda u: (SPEECH_WATCH_STATE.update({'active': False}), threading.Thread(target=live_speech_continuous_worker, args=(u,), daemon=True).start())), daemon=True).start()
+        auto_audit_scheduler.start_auto_audit_scheduler(outcome_verifier, send_telegram)
         telegram_polling_loop()

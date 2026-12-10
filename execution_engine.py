@@ -72,13 +72,14 @@ class InstitutionalExecutionEngine:
         layers_count = min(self.max_layers, 3) if total_lot >= 0.03 else 1
         lot_per_layer = max(0.01, round(total_lot / layers_count, 2))
 
-        step = round(sl_dist * 0.18, 2)
+        ote_offsets = [0.05, 0.18, 0.32]
         is_buy = "BUY" in direction
         tps = [tp1, tp2, tp3]
         layers = []
 
         for idx in range(layers_count):
-            px = round(entry - (idx * step), 2) if is_buy else round(entry + (idx * step), 2)
+            offset = round(sl_dist * ote_offsets[idx % len(ote_offsets)], 2)
+            px = round(entry - offset, 2) if is_buy else round(entry + offset, 2)
             layers.append(
                 {
                     "layer": idx + 1,
@@ -268,21 +269,48 @@ class InstitutionalExecutionEngine:
                 "message": f"DARURAT: Posisi {side} langsung ditutup karena Hard SL gagal terpasang ({sl_res.get('error', '')[:60]}).",
             }
             
-        tp_res = self._binance_request(
-            "POST",
-            "/fapi/v1/order",
-            {
-                "symbol": clean_sym,
-                "side": opp_side,
-                "type": "TAKE_PROFIT_MARKET",
-                "stopPrice": round(tp1_px, 1),
-                "closePosition": "true",
-                "workingType": "MARK_PRICE",
-            },
-        )
+        tp2_px = _safe_float(setup.get("tp2"), tp1_px)
+        tp3_px = _safe_float(setup.get("tp3"), tp2_px)
+        q1 = round(net_qty * 0.50, 3)
+        q2 = round(net_qty * 0.30, 3)
+        q3 = round(max(net_qty - q1 - q2, 0.0), 3)
 
         sl_tag = "OK" if sl_res.get("ok") else f"Err:{sl_res.get('error', '')[:40]}"
-        tp_tag = "OK" if tp_res.get("ok") else f"Err:{tp_res.get('error', '')[:40]}"
+        if q1 >= 0.002 and q2 >= 0.002 and q3 >= 0.002 and round(tp2_px, 1) != round(tp1_px, 1):
+            tp_legs = [("TP1(50%)", tp1_px, q1), ("TP2(30%)", tp2_px, q2), ("TP3(20%)", tp3_px, q3)]
+            tp_statuses = []
+            for lbl, tpx, tqty in tp_legs:
+                r_tp = self._binance_request(
+                    "POST",
+                    "/fapi/v1/order",
+                    {
+                        "symbol": clean_sym,
+                        "side": opp_side,
+                        "type": "TAKE_PROFIT_MARKET",
+                        "stopPrice": round(tpx, 1),
+                        "quantity": tqty,
+                        "reduceOnly": "true",
+                        "workingType": "MARK_PRICE",
+                    },
+                )
+                st_lbl = "OK" if r_tp.get("ok") else f"Err:{r_tp.get('error', '')[:25]}"
+                tp_statuses.append(f"{lbl}@{round(tpx, 1)}[{st_lbl}]")
+            tp_summary = " | ".join(tp_statuses)
+        else:
+            tp_res = self._binance_request(
+                "POST",
+                "/fapi/v1/order",
+                {
+                    "symbol": clean_sym,
+                    "side": opp_side,
+                    "type": "TAKE_PROFIT_MARKET",
+                    "stopPrice": round(tp1_px, 1),
+                    "closePosition": "true",
+                    "workingType": "MARK_PRICE",
+                },
+            )
+            tp_tag = "OK" if tp_res.get("ok") else f"Err:{tp_res.get('error', '')[:40]}"
+            tp_summary = f"TP1(100%)@{round(tp1_px, 1)}[{tp_tag}]"
 
         return {
             "mode": mode_label,
@@ -290,10 +318,226 @@ class InstitutionalExecutionEngine:
             "plan": plan,
             "message": (
                 f"Eksekusi Binance {bal['mode']} ({horizon_label}): 1 Posisi Net {side} {net_qty} BTC "
-                f"(gabungan {len(plan['layers'])} layer | Saldo: ${avail:.2f} | Risk: ${risk_usd} | "
-                f"Hard SL {round(sl_px, 1)} [{sl_tag}] | TP1 {round(tp1_px, 1)} [{tp_tag}])."
+                f"(Saldo: ${avail:.2f} | Risk: ${risk_usd} | Hard SL {round(sl_px, 1)} [{sl_tag}] | {tp_summary})."
             ),
         }
+
+
+    def monitor_and_apply_auto_bep(self, notify_fn=None) -> list[str]:
+        """Pantau posisi terbuka di MetaApi (MT5) & Binance Futures; geser SL ke BEP+1 setelah TP1 tercapai."""
+        moved_msgs: list[str] = []
+        if not hasattr(self, "_bep_moved_keys"):
+            self._bep_moved_keys = set()
+
+        try:
+            import sqlite3
+            db_path = Path("/root/quant-AgentLang-247/agentlang.db")
+            if not db_path.exists():
+                return moved_msgs
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, symbol, horizon, direction, entry, sl, tp1, status FROM trade_journal WHERE status LIKE 'OPEN%' OR status LIKE 'EXECUTED%' OR status LIKE 'APPROVED%' OR status LIKE 'AUTO%'"
+            ).fetchall()
+            conn.close()
+        except Exception:
+            rows = []
+
+        # Cek posisi aktif di Binance Futures Testnet / Live
+        if self.binance_api_key and self.binance_api_secret:
+            try:
+                pos_res = self._binance_request("GET", "/fapi/v2/positionRisk", {"symbol": "BTCUSDT"})
+                if pos_res.get("ok") and isinstance(pos_res.get("data"), list):
+                    for p in pos_res["data"]:
+                        amt = float(p.get("positionAmt", 0.0) or 0.0)
+                        if abs(amt) <= 0:
+                            continue
+                        entry_px = float(p.get("entryPrice", 0.0) or 0.0)
+                        mark_px = float(p.get("markPrice", 0.0) or 0.0)
+                        if entry_px <= 0 or mark_px <= 0:
+                            continue
+                        is_long = amt > 0
+                        # Cari TP1 dari journal jika ada, fallback ke 1.5x estimasi buffer
+                        tp1_target = None
+                        for r in rows:
+                            if "BTC" in str(r["symbol"]).upper() and float(r["tp1"] or 0.0) > 0:
+                                tp1_target = float(r["tp1"])
+                                break
+                        bep_plus = round(entry_px + max(entry_px * 0.0004, 15.0), 1) if is_long else round(entry_px - max(entry_px * 0.0004, 15.0), 1)
+                        key = f"BIN_BTC_{round(entry_px, 1)}_{'L' if is_long else 'S'}"
+                        tp1_hit = (mark_px >= tp1_target) if (tp1_target and is_long) else ((mark_px <= tp1_target) if tp1_target else False)
+                        if tp1_hit and key not in self._bep_moved_keys:
+                            opp_side = "SELL" if is_long else "BUY"
+                            # Batalkan STOP_MARKET lama lalu pasang BEP+1 baru
+                            open_ords = self._binance_request("GET", "/fapi/v1/openOrders", {"symbol": "BTCUSDT"})
+                            if open_ords.get("ok") and isinstance(open_ords.get("data"), list):
+                                for o in open_ords["data"]:
+                                    if o.get("type") == "STOP_MARKET" and o.get("orderId"):
+                                        self._binance_request("DELETE", "/fapi/v1/order", {"symbol": "BTCUSDT", "orderId": o["orderId"]})
+                            sl_bep = self._binance_request(
+                                "POST",
+                                "/fapi/v1/order",
+                                {
+                                    "symbol": "BTCUSDT",
+                                    "side": opp_side,
+                                    "type": "STOP_MARKET",
+                                    "stopPrice": bep_plus,
+                                    "closePosition": "true",
+                                    "workingType": "MARK_PRICE",
+                                },
+                            )
+                            if sl_bep.get("ok"):
+                                self._bep_moved_keys.add(key)
+                                msg = f"🛡️ AUTO-BEP BINANCE BTCUSDT: TP1 ({tp1_target}) tercapai -> SL digeser ke BEP+1 ({bep_plus})"
+                                moved_msgs.append(msg)
+                                if notify_fn:
+                                    notify_fn(msg)
+            except Exception as e:
+                print("[AUTO-BEP BINANCE ERR]", e)
+
+        # Cek posisi terbuka di MetaApi (MT5)
+        metaapi_enabled = str(os.getenv("METAAPI_ENABLED", "false")).strip().lower() in ("1", "true", "yes", "on")
+        if metaapi_enabled and self.metaapi_token and self.metaapi_account_id:
+            try:
+                region = os.getenv("METAAPI_REGION", "london").strip() or "london"
+                base_url = f"https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{self.metaapi_account_id}"
+                headers = {"auth-token": self.metaapi_token}
+                pr = requests.get(f"{base_url}/positions", headers=headers, timeout=10)
+                if pr.status_code == 200 and isinstance(pr.json(), list):
+                    for pos in pr.json():
+                        pos_id = str(pos.get("id", ""))
+                        sym = str(pos.get("symbol", ""))
+                        p_type = str(pos.get("type", ""))
+                        open_px = float(pos.get("openPrice", 0.0) or 0.0)
+                        cur_px = float(pos.get("currentPrice", 0.0) or 0.0)
+                        cur_sl = float(pos.get("stopLoss", 0.0) or 0.0)
+                        tp_val = float(pos.get("takeProfit", 0.0) or 0.0)
+                        if not pos_id or open_px <= 0 or cur_px <= 0 or pos_id in self._bep_moved_keys:
+                            continue
+                        is_buy = "BUY" in p_type.upper()
+                        bep_plus = round(open_px + 0.25, 2) if is_buy else round(open_px - 0.25, 2)
+                        already_at_bep = (cur_sl >= bep_plus - 0.02) if is_buy else (cur_sl > 0 and cur_sl <= bep_plus + 0.02)
+                        tp1_reached = (tp_val > 0 and ((is_buy and cur_px >= tp_val) or ((not is_buy) and cur_px <= tp_val)))
+                        if tp1_reached and not already_at_bep:
+                            mr = requests.post(
+                                f"{base_url}/trade",
+                                headers={**headers, "Content-Type": "application/json"},
+                                json={
+                                    "actionType": "POSITION_MODIFY",
+                                    "positionId": pos_id,
+                                    "stopLoss": bep_plus,
+                                    "takeProfit": tp_val,
+                                },
+                                timeout=10,
+                            )
+                            if mr.status_code in (200, 201):
+                                self._bep_moved_keys.add(pos_id)
+                                msg = f"🛡️ AUTO-BEP MT5 {sym}: TP1 ({tp_val}) tercapai -> SL digeser ke BEP+1 ({bep_plus})"
+                                moved_msgs.append(msg)
+                                if notify_fn:
+                                    notify_fn(msg)
+            except Exception as e:
+                print("[AUTO-BEP METAAPI ERR]", e)
+
+        return moved_msgs
+
+
+    def cleanup_stale_pending_orders(self, notify_fn=None) -> list[str]:
+        """Hapus pending order kadaluwarsa (lewat batas waktu atau harga terbang jauh) di MT5 & Binance Futures."""
+        cleaned_msgs: list[str] = []
+        if not hasattr(self, "_order_birth_ts"):
+            self._order_birth_ts = {}
+
+        now = time.time()
+        default_ttl_sec = 90 * 60  # 90 menit default
+
+        # 1. Bersihkan pending order kadaluwarsa di MetaApi (MT5)
+        metaapi_enabled = str(os.getenv("METAAPI_ENABLED", "false")).strip().lower() in ("1", "true", "yes", "on")
+        if metaapi_enabled and self.metaapi_token and self.metaapi_account_id:
+            try:
+                region = os.getenv("METAAPI_REGION", "london").strip() or "london"
+                base_url = f"https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{self.metaapi_account_id}"
+                headers = {"auth-token": self.metaapi_token}
+
+                cur_px = 0.0
+                for sym_try in ("XAUUSD", "#GOLD", "XAUUSDm"):
+                    sr = requests.get(f"{base_url}/symbols/{sym_try}/current-price", headers=headers, timeout=8)
+                    if sr.status_code == 200:
+                        d = sr.json() or {}
+                        bid = float(d.get("bid", 0.0) or 0.0)
+                        ask = float(d.get("ask", 0.0) or 0.0)
+                        if bid > 0 and ask > 0:
+                            cur_px = round((bid + ask) / 2.0, 2)
+                            break
+
+                r_ord = requests.get(f"{base_url}/orders", headers=headers, timeout=10)
+                if r_ord.status_code == 200 and isinstance(r_ord.json(), list):
+                    for o in r_ord.json():
+                        oid = str(o.get("id", ""))
+                        comment = str(o.get("comment", ""))
+                        if not oid or ("QuantLang" not in comment and "L" not in comment):
+                            continue
+                        birth = self._order_birth_ts.setdefault(f"MT5_{oid}", now)
+                        age_sec = now - birth
+                        open_px = float(o.get("openPrice", 0.0) or 0.0)
+                        sl_px = float(o.get("stopLoss", 0.0) or 0.0)
+                        sl_band = max(abs(open_px - sl_px), 4.0) if (open_px > 0 and sl_px > 0) else 6.0
+                        runaway = (cur_px > 0 and open_px > 0 and abs(cur_px - open_px) > (sl_band * 1.5))
+                        expired = age_sec >= default_ttl_sec
+
+                        if expired or runaway:
+                            reason = f"umur {int(age_sec // 60)}m" if expired else f"harga lari ke {cur_px} (limit {open_px})"
+                            dr = requests.post(
+                                f"{base_url}/trade",
+                                headers={**headers, "Content-Type": "application/json"},
+                                json={"actionType": "ORDER_CANCEL", "orderId": oid},
+                                timeout=10,
+                            )
+                            if dr.status_code in (200, 201):
+                                self._order_birth_ts.pop(f"MT5_{oid}", None)
+                                msg = f"🧹 AUTO-CANCEL MT5 {o.get('symbol', 'XAUUSD')} #{oid} ({o.get('type', '')} @{open_px}) dihapus — {reason}."
+                                cleaned_msgs.append(msg)
+                                if notify_fn:
+                                    notify_fn(msg)
+            except Exception as e:
+                print("[AUTO-CANCEL METAAPI ERR]", e)
+
+        # 2. Bersihkan open order yang belum terisi & sudah kadaluwarsa di Binance Futures
+        if self.binance_api_key and self.binance_api_secret:
+            try:
+                mark_px = 0.0
+                pr = self._binance_request("GET", "/fapi/v2/positionRisk", {"symbol": "BTCUSDT"})
+                if pr.get("ok") and isinstance(pr.get("data"), list) and pr["data"]:
+                    mark_px = float(pr["data"][0].get("markPrice", 0.0) or 0.0)
+
+                oor = self._binance_request("GET", "/fapi/v1/openOrders", {"symbol": "BTCUSDT"})
+                if oor.get("ok") and isinstance(oor.get("data"), list):
+                    for o in oor.json() if hasattr(oor, "json") else oor["data"]:
+                        oid = o.get("orderId")
+                        otype = str(o.get("type", ""))
+                        # Jangan hapus STOP_MARKET / TAKE_PROFIT_MARKET proteksi posisi aktif
+                        if not oid or otype in ("STOP_MARKET", "TAKE_PROFIT_MARKET"):
+                            continue
+                        upd_ms = int(o.get("updateTime") or o.get("time") or 0)
+                        age_sec = ((now * 1000.0 - upd_ms) / 1000.0) if upd_ms > 0 else (now - self._order_birth_ts.setdefault(f"BIN_{oid}", now))
+                        px_ref = float(o.get("price", 0.0) or o.get("stopPrice", 0.0) or 0.0)
+                        runaway_pct = (abs(mark_px - px_ref) / max(px_ref, 1.0)) if (mark_px > 0 and px_ref > 0) else 0.0
+                        expired = age_sec >= default_ttl_sec
+                        runaway = runaway_pct > 0.012
+
+                        if expired or runaway:
+                            reason = f"umur {int(age_sec // 60)}m" if expired else f"harga lari {runaway_pct * 100:.2f}% dari {px_ref}"
+                            cr = self._binance_request("DELETE", "/fapi/v1/order", {"symbol": "BTCUSDT", "orderId": oid})
+                            if cr.get("ok"):
+                                self._order_birth_ts.pop(f"BIN_{oid}", None)
+                                msg = f"🧹 AUTO-CANCEL BINANCE BTCUSDT #{oid} ({otype} @{px_ref}) dibatalkan — {reason}."
+                                cleaned_msgs.append(msg)
+                                if notify_fn:
+                                    notify_fn(msg)
+            except Exception as e:
+                print("[AUTO-CANCEL BINANCE ERR]", e)
+
+        return cleaned_msgs
 
     # =========================================================================
     # FUNGSI UTAMA EKSEKUSI (BTC -> BINANCE FUTURES | XAU -> METAAPI / AUDIT)
@@ -315,7 +559,40 @@ class InstitutionalExecutionEngine:
                 ),
             }
 
-        url = f"https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts/{self.metaapi_account_id}/trade"
+        metaapi_enabled = str(os.getenv("METAAPI_ENABLED", "false")).strip().lower() in ("1", "true", "yes", "on")
+        metaapi_auto_exec = str(os.getenv("METAAPI_AUTO_EXECUTE", "false")).strip().lower() in ("1", "true", "yes", "on")
+        max_lot = float(os.getenv("METAAPI_MAX_LOT", "0.10"))
+
+        if not (metaapi_enabled and metaapi_auto_exec):
+            return {
+                "mode": "METAAPI_GUARD_BLOCKED",
+                "horizon": horizon_label,
+                "plan": plan,
+                "placed": [],
+                "errors": ["METAAPI_ENABLED atau METAAPI_AUTO_EXECUTE masih false"],
+                "message": (
+                    f"Guard aktif: order {horizon_label} ({plan['direction']}) diblokir sebelum kirim ke MetaApi "
+                    f"(enabled={metaapi_enabled}, auto_execute={metaapi_auto_exec})."
+                ),
+            }
+
+        if max_lot < 0.01:
+            raise ValueError(f"METAAPI_MAX_LOT tidak valid ({max_lot}).")
+
+        for lyr in plan["layers"]:
+            vol = float(lyr.get("lot", 0.0))
+            px = float(lyr.get("price", 0.0))
+            sl_val = float(lyr.get("sl", 0.0))
+            if vol <= 0:
+                raise ValueError(f"Lot layer tidak valid ({vol}).")
+            if vol > max_lot:
+                lyr["lot"] = round(max_lot, 2)
+            if px <= 0 or sl_val == px:
+                raise ValueError(f"Harga/SL layer tidak valid (price={px}, sl={sl_val}).")
+        plan["total_lot"] = round(sum(float(l["lot"]) for l in plan["layers"]), 2)
+
+        region = os.getenv("METAAPI_REGION", "london").strip() or "london"
+        url = f"https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{self.metaapi_account_id}/trade"
         headers = {"auth-token": self.metaapi_token, "Content-Type": "application/json"}
         placed = []
         errors = []
@@ -325,18 +602,18 @@ class InstitutionalExecutionEngine:
             payload = {
                 "actionType": action_type,
                 "symbol": symbol,
-                "volume": lyr["lot"],
-                "openPrice": lyr["price"],
-                "stopLoss": lyr["sl"],
-                "takeProfit": lyr["tp"],
+                "volume": float(lyr["lot"]),
+                "openPrice": round(float(lyr["price"]), 2),
+                "stopLoss": round(float(lyr["sl"]), 2),
+                "takeProfit": round(float(lyr["tp"]), 2),
                 "comment": f"QuantLang-{horizon_label[:5]}-L{lyr['layer']}",
             }
             try:
-                r = requests.post(url, headers=headers, json=payload, timeout=10)
+                r = requests.post(url, headers=headers, json=payload, timeout=12)
                 if r.status_code in (200, 201):
-                    placed.append(f"L{lyr['layer']}@{lyr['price']}")
+                    placed.append(f"L{lyr['layer']}@{lyr['price']}({lyr['lot']})")
                 else:
-                    errors.append(f"L{lyr['layer']}:HTTP{r.status_code}")
+                    errors.append(f"L{lyr['layer']}:HTTP{r.status_code}:{r.text[:100]}")
             except Exception as e:
                 errors.append(f"L{lyr['layer']}:{str(e)[:40]}")
 

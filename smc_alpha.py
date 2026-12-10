@@ -727,15 +727,20 @@ class InstitutionalSMCAlphaEngine:
         is_xau = "XAU" in symbol.upper()
         if is_xau:
             if horizon_mode == "SCALP":
-                return (2.0, 4.5, live_price * 0.0045)
+                return (4.0, 6.0, live_price * 0.0055)
             if horizon_mode == "INTRADAY":
-                return (5.0, 12.0, live_price * 0.0140)
+                return (6.0, 9.0, live_price * 0.0140)
             if horizon_mode == "SWING":
-                return (10.0, 22.0, live_price * 0.0900)
-            return (16.0, 35.0, live_price * 0.2200)
+                return (15.0, 30.0, live_price * 0.0900)
+            return (15.0, 30.0, live_price * 0.2200)
 
         if horizon_mode == "SCALP":
-            return (live_price * 0.0015, live_price * 0.0035, live_price * 0.0090)
+            return (live_price * 0.0035, live_price * 0.0065, live_price * 0.0150)
+        if horizon_mode == "INTRADAY":
+            return (live_price * 0.0065, live_price * 0.0120, live_price * 0.0320)
+        if horizon_mode == "SWING":
+            return (live_price * 0.0150, live_price * 0.0280, live_price * 0.1800)
+        return (live_price * 0.0150, live_price * 0.0280, live_price * 0.4200)
         if horizon_mode == "INTRADAY":
             return (live_price * 0.0040, live_price * 0.0085, live_price * 0.0280)
         if horizon_mode == "SWING":
