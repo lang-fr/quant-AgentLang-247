@@ -64,8 +64,18 @@ def fetch_cryptopanic_sentiment(limit: int = 6) -> Dict[str, Any]:
     bull_cnt = 0
     bear_cnt = 0
 
-    bull_words = ("surge", "rally", "inflow", "approve", "bull", "soar", "record high", "etf buy", "accumulate", "breakout")
-    bear_words = ("crash", "plunge", "outflow", "hack", "ban", "sec sue", "bear", "dump", "liquidat", "drop", "exploit")
+    bull_words = (
+        "surge", "rally", "inflow", "inflows", "approve", "approved", "bull", "bullish",
+        "soar", "soars", "record high", "all-time high", "ath", "etf buy", "accumulate",
+        "accumulation", "breakout", "adoption", "upgrade", "upgrades", "institutional",
+        "buy", "gains", "recovery", "support"
+    )
+    bear_words = (
+        "crash", "plunge", "plunges", "outflow", "outflows", "hack", "hacked", "ban",
+        "sec sue", "bear", "bearish", "dump", "liquidat", "liquidation", "drop", "drops",
+        "exploit", "threat", "threats", "warning", "sell-off", "selloff", "fear", "risk",
+        "crackdown", "fine", "fined", "delay", "delayed"
+    )
 
     if api_key:
         try:
