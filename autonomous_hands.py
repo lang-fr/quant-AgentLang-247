@@ -292,7 +292,7 @@ def run_autonomous_agent_turn(
         prompt_body = f"{user_message}\n\n[RINGKASAN KONTEKS PASAR LIVE]:\n{enriched_context[:3500]}"
 
     contents = [{"role": "user", "parts": [{"text": prompt_body}]}]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
 
     for _step in range(4):
         payload = {
@@ -350,4 +350,33 @@ def run_autonomous_agent_turn(
         except Exception:
             return ""
 
+    _gf = _groq_fallback_chat(prompt_body, sys_inst)
+    if _gf:
+        return _gf
     return ""
+
+def _groq_fallback_chat(prompt_txt: str, sys_txt: str) -> str:
+    gkey = os.getenv('GROQ_API_KEY', '').strip()
+    if not gkey:
+        return ''
+    try:
+        r = requests.post(
+            'https://api.groq.com/openai/v1/chat/completions',
+            headers={'Authorization': f'Bearer {gkey}', 'Content-Type': 'application/json'},
+            json={
+                'model': os.getenv('GROQ_MODEL', 'llama-3.3-70b-versatile'),
+                'messages': [
+                    {'role': 'system', 'content': sys_txt},
+                    {'role': 'user', 'content': prompt_txt[:6000]},
+                ],
+                'temperature': 0.2,
+                'max_tokens': 1200,
+            },
+            timeout=25,
+        )
+        if r.status_code < 400:
+            ch = (r.json().get('choices') or [{}])[0]
+            return ((ch.get('message') or {}).get('content') or '').strip()
+    except Exception:
+        pass
+    return ''

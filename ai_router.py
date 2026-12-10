@@ -131,9 +131,9 @@ class FlagshipAIRouter:
 
         safe_prompt = prompt[:14000]
         ordered = (
-            [self.gemini_deep_model, self.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash"]
+            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
             if prefer_deep
-            else [self.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash", self.gemini_deep_model]
+            else [self.gemini_model, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", self.gemini_deep_model]
         )
         seen = set()
         for model_name in ordered:
