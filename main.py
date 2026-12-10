@@ -2284,6 +2284,11 @@ def drain_telegram_updates_briefly(duration_sec: int = 25):
                     if m_txt and not m_txt.startswith("/") and (not TELEGRAM_CHAT_ID or m_cid == TELEGRAM_CHAT_ID):
                         try:
                             enriched_q = build_enriched_chat_query(m_txt)
+                            _PING_WORDS = {'bro', 'bang', 'min', 'bot', 'tes', 'test', 'ping', 'halo', 'hi', 'p'}
+                            _q_chk = str(locals().get('q') or locals().get('m_txt') or locals().get('text') or '').strip().lower()
+                            if _q_chk in _PING_WORDS:
+                                send_telegram('🤖 AgentLang aktif & online. Kirim perintah (/report, /hub xau, /hub btc, /etf, /cot, /audit), kirim foto chart, atau ajukan pertanyaan riset/kode.')
+                                return
                             if autonomous_hands is not None:
                                 _q_src = locals().get('q') or locals().get('m_txt') or locals().get('text') or ''
                                 _ctx_src = locals().get('enriched_q') or ''

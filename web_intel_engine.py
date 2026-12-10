@@ -237,3 +237,12 @@ def get_macro_and_calendar_context() -> dict:
         except Exception:
             pass
     return out
+
+
+def collect_7_sources_intel(query: str = 'FOMC macro calendar XAUUSD BTCUSDT'):
+    try:
+        if 'search_live_internet' in globals():
+            return {'query': query, 'items': search_live_internet(query, max_items=5)}
+    except Exception as _e:
+        return {'error': str(_e)}
+    return {'query': query, 'items': []}
