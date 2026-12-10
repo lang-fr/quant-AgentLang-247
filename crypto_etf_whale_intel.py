@@ -91,7 +91,7 @@ def fetch_cryptopanic_sentiment(limit: int = 6) -> Dict[str, Any]:
 
     if not items:
         try:
-            r = requests.get("https://cryptopanic.com/news/rss/", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            r = requests.get("https://cointelegraph.com/rss", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
             if r.status_code == 200:
                 root = ET.fromstring(r.content)
                 for item in root.findall(".//item")[:limit]:
@@ -105,7 +105,7 @@ def fetch_cryptopanic_sentiment(limit: int = 6) -> Dict[str, Any]:
                         bear_cnt += 1
                     else:
                         sentiment = "NEUTRAL"
-                    items.append({"title": title, "sentiment": sentiment, "source": "CryptoPanic RSS"})
+                    items.append({"title": title, "sentiment": sentiment, "source": "Cointelegraph RSS"})
         except Exception as e:
             return {"status": f"error: {str(e)[:80]}", "headlines": []}
 
