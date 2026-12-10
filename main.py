@@ -2146,6 +2146,10 @@ def telegram_polling_loop():
                         threading.Thread(target=run_hub_cmd, daemon=True).start()
                 else:
                     def reply_chat(q=text):
+                        _EARLY_PING_WORDS = {'bro', 'bang', 'min', 'bot', 'tes', 'test', 'ping', 'halo', 'hi', 'p'}
+                        if str(q or '').strip().lower() in _EARLY_PING_WORDS:
+                            send_telegram('🤖 AgentLang aktif & online (Gemini router OK). Kirim /report, /hub xau, /hub btc, /etf, /cot, /audit, foto chart, atau pertanyaan riset.')
+                            return
                         try:
                             if any(w in str(m.get("text", "")).lower() for w in ("glitch", "feed jadwalnya kosong", "tidak ada event ekonomi spesifik")):
                                 CHAT_HISTORY.clear()
