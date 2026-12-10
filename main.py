@@ -380,6 +380,11 @@ def ask_ai_router(
 
     if not res and hasattr(ai_router, "generate"):
         try:
+            _PING_FAST_SET = {'bro', 'bang', 'min', 'bot', 'tes', 'test', 'ping', 'halo', 'hi', 'p'}
+            _q_now = str(locals().get('q') or locals().get('m_txt') or locals().get('text') or '').strip().lower()
+            if _q_now in _PING_FAST_SET:
+                send_telegram('🤖 AgentLang aktif & online. Kirim /report, /hub xau, /hub btc, /etf, /cot, /audit, foto chart, atau pertanyaan riset.')
+                return
             r_out = ai_router.generate(
                 prompt=prompt,
                 system_instruction=merged_sys,

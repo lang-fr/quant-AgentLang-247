@@ -125,7 +125,7 @@ class FlagshipAIRouter:
 
     def _call_gemini_cascade(
         self, prompt: str, system_instruction: str = "", prefer_deep: bool = False
-    ) -> Tuple[Optional[str], str]:
+    , use_web_search: bool = False, **kwargs) -> Tuple[Optional[str], str]:
         if not self.gemini_api_key:
             return None, ""
 
@@ -193,7 +193,7 @@ class FlagshipAIRouter:
 
     def _call_anthropic_cascade(
         self, prompt: str, system_instruction: str = "", prefer_deep: bool = False
-    ) -> Tuple[Optional[str], str]:
+    , use_web_search: bool = False, **kwargs) -> Tuple[Optional[str], str]:
         if not self.anthropic_api_key:
             return None, ""
         for model_name in [self.anthropic_model, "claude-3-7-sonnet-latest"]:
@@ -208,7 +208,7 @@ class FlagshipAIRouter:
 
     def _call_groq_backup(
         self, prompt: str, system_instruction: str = "", prefer_deep: bool = False
-    ) -> Tuple[Optional[str], str]:
+    , use_web_search: bool = False, **kwargs) -> Tuple[Optional[str], str]:
         if not self.groq_api_key:
             return None, ""
         url = "https://api.groq.com/openai/v1/chat/completions"
