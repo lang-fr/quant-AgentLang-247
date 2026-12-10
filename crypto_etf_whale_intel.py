@@ -29,8 +29,8 @@ def fetch_btc_spot_etf_flow() -> Dict[str, Any]:
         recent = date_rows[-6:] if date_rows else lines[-6:]
         headers_list = []
         for idx_l, ln in enumerate(lines):
-            if re.search(r"\b(Total|09 Dec 2026|10 Dec 2026)\b", ln, re.I):
-                for prev in reversed(lines[max(0, idx_l - 6):idx_l]):
+            if re.search(r"\b(Total|Average|Maximum|Minimum)\b", ln, re.I) or re.search(r"\b\d{1,2}\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+202\d\b", ln, re.I):
+                for prev in reversed(lines[max(0, idx_l - 12):idx_l]):
                     if "---" in prev:
                         continue
                     imgs = re.findall(r"!\[Image\s+\d+:\s*([^\]]+)\]", prev, re.I)
@@ -41,11 +41,12 @@ def fetch_btc_spot_etf_flow() -> Dict[str, Any]:
                             m = re.search(r"!\[Image\s+\d+:\s*([^\]]+)\]", c, re.I)
                             if m:
                                 clean_cols.append(m.group(1).strip())
-                            elif c and not c.startswith("http"):
+                            elif c and not c.startswith("http") and not c.startswith("[!["):
                                 clean_cols.append(c)
                         headers_list = clean_cols
                         break
-                break
+                if headers_list:
+                    break
 
         return {
             "source": "Farside Investors (BTC Spot ETF Flow, US$m)",
