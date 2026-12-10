@@ -227,7 +227,7 @@ class FlagshipAIRouter:
                     "temperature": 0.2,
                     "max_tokens": 1200,
                 },
-                timeout=25,
+                timeout=15,
             )
             if r.status_code < 400:
                 ch = (r.json().get("choices") or [{}])[0]

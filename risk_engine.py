@@ -1,3 +1,36 @@
+
+_FF_CACHE_FILE = '/tmp/ff_calendar_thisweek_cache.json'
+def _fetch_ff_calendar_cached(url: str = 'https://nfs.faireconomy.media/ff_calendar_thisweek.json', timeout: int = 8, ttl_sec: int = 1200):
+    import json as _j, os as _o, time as _t, requests as _r
+    now = _t.time()
+    if _o.path.exists(_FF_CACHE_FILE):
+        try:
+            d = _j.loads(open(_FF_CACHE_FILE, 'r', encoding='utf-8').read())
+            if isinstance(d.get('events'), list) and d.get('events') and (now - float(d.get('ts', 0))) < ttl_sec:
+                return d['events']
+        except Exception:
+            pass
+    try:
+        resp = _r.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=timeout)
+        resp.raise_for_status()
+        evs = resp.json()
+        if isinstance(evs, list) and evs:
+            try:
+                open(_FF_CACHE_FILE, 'w', encoding='utf-8').write(_j.dumps({'ts': now, 'events': evs}))
+            except Exception:
+                pass
+            return evs
+    except Exception:
+        if _o.path.exists(_FF_CACHE_FILE):
+            try:
+                d = _j.loads(open(_FF_CACHE_FILE, 'r', encoding='utf-8').read())
+                if isinstance(d.get('events'), list) and d.get('events'):
+                    return d['events']
+            except Exception:
+                pass
+        raise
+    return []
+
 import logging
 import os
 import sqlite3
@@ -9,6 +42,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("mcp").setLevel(logging.WARNING)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -203,9 +238,7 @@ class InstitutionalRiskEngine:
     def check_tier1_usd_news(self) -> Dict:
         url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
         try:
-            resp = requests.get(url, timeout=8)
-            resp.raise_for_status()
-            events = resp.json()
+            events = _fetch_ff_calendar_cached(url=url, timeout=8)
             now_utc = datetime.now(timezone.utc)
             blocking_events = []
 

@@ -199,16 +199,28 @@ def format_etf_whale_report(bundle: Dict[str, Any]) -> str:
     lines = ["📊 LAPORAN ETF BITCOIN SPOT, SENTIMEN & WHALE RADAR:\n"]
 
     lines.append("1️⃣ Farside BTC Spot ETF Flow (US$m):")
+    hdrs = etf.get("headers") or etf.get("columns") or []
+    if isinstance(hdrs, (list, tuple)) and hdrs:
+        lines.append(f"• Kolom: " + " | ".join(str(h).strip() for h in hdrs if str(h).strip()))
     rows = etf.get("recent_table_rows") or []
     if rows:
         for r in rows[-4:]:
-            lines.append(f"• {r[:110]}")
+            txt_r = str(r).strip()
+            if len(txt_r) > 160:
+                cut = txt_r.rfind(" | ", 0, 160)
+                txt_r = (txt_r[:cut] if cut > 40 else txt_r[:160].rsplit(" ", 1)[0]) + " ..."
+            lines.append(f"• {txt_r}")
     else:
         lines.append(f"• Status: {etf.get('status', 'N/A')}")
 
     lines.append(f"\n2️⃣ CryptoPanic Sentiment ({cp.get('overall_sentiment', 'N/A')} | Bull:{cp.get('bullish_count',0)} Bear:{cp.get('bearish_count',0)}):")
-    for h in (cp.get("headlines") or [])[:4]:
-        lines.append(f"• [{h.get('sentiment')}] {h.get('title')}")
+    cp_items = (cp.get("headlines") or [])[:4]
+    if cp_items:
+        for h in cp_items:
+            lines.append(f"• [{h.get('sentiment')}] {h.get('title')}")
+    else:
+        cp_note = cp.get("status") or cp.get("error") or "Tidak ada headline / feed kosong atau rate-limited."
+        lines.append(f"• Status: {cp_note}")
 
     lines.append(f"\n3️⃣ Cross-Exchange BTC Funding & Spread (Spread: ${cx.get('cross_exchange_spread_usd', 'N/A')}):")
     for ex_name, info in (cx.get("exchanges") or {}).items():
