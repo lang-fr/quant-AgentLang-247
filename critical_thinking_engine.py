@@ -55,11 +55,8 @@ class CriticalThinkingEngine:
         if 7 <= hr < 13:
             session = "ASIA_ACCUMULATION"
             is_prime = False
-        elif 13 <= hr < 18:
+        elif 13 <= hr < 19:
             session = "LONDON_KILLZONE"
-            is_prime = True
-        elif hr == 18:
-            session = "LONDON_NY_OVERLAP_KILLZONE"
             is_prime = True
         elif hr >= 19 or hr < 2:
             session = "NY_KILLZONE_SILVER_BULLET"

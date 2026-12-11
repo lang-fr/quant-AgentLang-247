@@ -62,6 +62,16 @@ class InstitutionalExecutionEngine:
         tp3 = _safe_float(setup.get("tp3"), tp2)
         direction = str(setup.get("direction", "BUY")).upper()
 
+        if entry <= 0 or sl <= 0 or abs(entry - sl) < 0.01:
+            return {
+                "symbol": symbol,
+                "direction": direction,
+                "risk_usd": 0.0,
+                "total_lot": 0.0,
+                "layers": [],
+                "guard_error": f"Entry/SL tidak valid (entry={entry}, sl={sl})",
+            }
+
         risk_usd = round(self.balance * (self.risk_pct / 100.0), 2)
         sl_dist = max(abs(entry - sl), 0.01)
 
@@ -331,7 +341,7 @@ class InstitutionalExecutionEngine:
 
         try:
             import sqlite3
-            db_path = Path("/root/quant-AgentLang-247/agentlang.db")
+            db_path = Path("/root/quant-AgentLang-247/quant_agentlang_247.db")
             if not db_path.exists():
                 return moved_msgs
             conn = sqlite3.connect(str(db_path))
@@ -544,6 +554,25 @@ class InstitutionalExecutionEngine:
     # =========================================================================
     def execute_horizon_setup(self, symbol: str, horizon_label: str, setup: dict) -> dict:
         plan = self.calculate_position_layers(symbol, setup)
+
+        max_hard_lot = float(os.getenv("HARD_MAX_LOT_CAP", "0.50"))
+        total_lot_chk = float(plan.get("total_lot", 0.0))
+        layers_chk = plan.get("layers") or []
+        if (
+            plan.get("guard_error")
+            or not layers_chk
+            or total_lot_chk <= 0.0
+            or total_lot_chk > max_hard_lot
+            or any(float(l.get("lot", 0.0)) <= 0.0 or float(l.get("lot", 0.0)) > max_hard_lot for l in layers_chk)
+        ):
+            return {
+                "mode": "LOT_GUARD_BLOCKED",
+                "horizon": horizon_label,
+                "plan": plan,
+                "placed": [],
+                "errors": [f"Lot tidak valid / di luar batas aman (total_lot={total_lot_chk}, max={max_hard_lot})"],
+                "message": f"🛑 GUARD MUTLAK: Eksekusi {horizon_label} ({symbol}) diblokir karena lot {total_lot_chk} tidak valid atau melewati batas aman ({max_hard_lot} lot).",
+            }
 
         if "BTC" in symbol.upper() and (self.binance_api_key and self.binance_api_secret):
             return self._execute_binance_net_horizon(symbol, horizon_label, setup, plan)
