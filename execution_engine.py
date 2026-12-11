@@ -1,3 +1,8 @@
+
+try:
+    from sniper_antimanip_gate import evaluate_antimanip_combo
+except Exception:
+    evaluate_antimanip_combo = None
 import os
 import time
 import math
