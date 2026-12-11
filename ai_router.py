@@ -124,33 +124,47 @@ class FlagshipAIRouter:
         return None, 0
 
     def _call_gemini_cascade(
-        self, prompt: str, system_instruction: str = "", prefer_deep: bool = False
-    , use_web_search: bool = False, **kwargs) -> Tuple[Optional[str], str]:
-        if not self.gemini_api_key:
+        self, prompt: str, system_instruction: str = "", prefer_deep: bool = False,
+        use_web_search: bool = False, **kwargs
+    ) -> Tuple[Optional[str], str]:
+        keys = [k for k in (
+            self.gemini_api_key,
+            os.getenv("GEMINI_API_KEY_2", "").strip(),
+            os.getenv("GEMINI_API_KEY_3", "").strip(),
+        ) if k]
+        if not keys:
             return None, ""
+        safe_prompt = str(prompt)[:10000]
+        ordered = []
+        for m in (
+            ([self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite"] if prefer_deep
+             else ["gemini-3.5-flash-lite", self.gemini_model, self.gemini_deep_model])
+        ):
+            if m and m not in ordered and m not in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-4-hydrogen", "gemini-3.8-flash"):
+                ordered.append(m)
 
-        safe_prompt = prompt[:9000]
-        ordered = (
-            [self.gemini_deep_model, self.gemini_model, "gemini-3.5-flash-lite"]
-            if prefer_deep
-            else [self.gemini_model, "gemini-3.5-flash-lite", self.gemini_deep_model]
-        )
-        seen = set()
-        for model_name in ordered:
-            if not model_name or model_name in seen or not _is_model_ready(model_name):
-                continue
-            seen.add(model_name)
-            try:
-                res, code = self._post_gemini(model_name, safe_prompt, system_instruction)
-            except TypeError:
-                res, code = self._post_gemini(model_name, safe_prompt, system_instruction, use_thinking=False)
-            if res:
-                return res, model_name
-            if code in (429, 503):
-                _mark_model_cooldown(model_name, 180)
-                continue
-            if code in (401, 403):
-                break
+        orig_key = self.gemini_api_key
+        try:
+            for idx, k in enumerate(keys, 1):
+                self.gemini_api_key = k
+                for m_name in ordered:
+                    cd = f"g{idx}:{m_name}"
+                    if "_is_model_ready" in globals() and not _is_model_ready(cd):
+                        continue
+                    try:
+                        res, code = self._post_gemini(m_name, safe_prompt, system_instruction)
+                    except TypeError:
+                        res, code = self._post_gemini(m_name, safe_prompt, system_instruction, use_thinking=False)
+                    if res:
+                        return res, (m_name if idx == 1 else f"{m_name}#K{idx}")
+                    if code in (429, 503) and "_mark_model_cooldown" in globals():
+                        _mark_model_cooldown(cd, 180)
+                    elif code == 404 and "_mark_model_cooldown" in globals():
+                        _mark_model_cooldown(cd, 3600)
+                    elif code in (401, 403):
+                        break
+        finally:
+            self.gemini_api_key = orig_key
         return None, ""
 
     def _post_anthropic(
@@ -238,47 +252,69 @@ class FlagshipAIRouter:
             logger.warning(f"Custom LLM error: {e}")
         return None, ""
 
+
+    def _call_backup_openai_compatible(self, prompt: str, system_instruction: str = "", prefer_deep: bool = False, use_web_search: bool = False, **kwargs) -> Tuple[Optional[str], str]:
+        api_key = (os.getenv("BACKUP_LLM_API_KEY") or os.getenv("OPENROUTER_API_KEY") or "").strip()
+        base_url = (os.getenv("BACKUP_LLM_BASE_URL") or ("https://openrouter.ai/api/v1" if os.getenv("OPENROUTER_API_KEY") else "") or "").strip().rstrip("/")
+        model = (os.getenv("BACKUP_LLM_MODEL") or os.getenv("OPENROUTER_MODEL") or "openrouter/free").strip()
+        if not (api_key and base_url and model):
+            return None, ""
+        try:
+            endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+            r = requests.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_instruction or "Jawab ringkas dan akurat."},
+                        {"role": "user", "content": prompt[:8000]},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 1200,
+                },
+                timeout=15,
+            )
+            if r.status_code < 400:
+                ch = (r.json().get("choices") or [{}])[0]
+                txt = ((ch.get("message") or {}).get("content") or "").strip()
+                if txt:
+                    return clean_plain_text(txt), f"{model} (OpenRouter/Backup)"
+        except Exception as e:
+            logger.warning(f"Backup OpenRouter error: {e}")
+        return None, ""
+
     def _call_groq_backup(
-        self, prompt: str, system_instruction: str = "", prefer_deep: bool = False
-    , use_web_search: bool = False, **kwargs) -> Tuple[Optional[str], str]:
+        self, prompt: str, system_instruction: str = "", prefer_deep: bool = False,
+        use_web_search: bool = False, **kwargs
+    ) -> Tuple[Optional[str], str]:
         if not self.groq_api_key:
             return None, ""
         url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json",
-        }
-        messages = []
+        headers = {"Authorization": f"Bearer {self.groq_api_key}", "Content-Type": "application/json"}
+        msgs = []
         if system_instruction:
-            messages.append({"role": "system", "content": system_instruction[:2000]})
-        messages.append({"role": "user", "content": prompt[:7500]})
+            msgs.append({"role": "system", "content": str(system_instruction)[:2000]})
+        msgs.append({"role": "user", "content": str(prompt)[:6800]})
 
-        for groq_model in ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"):
-            if not _is_model_ready(groq_model):
+        g_models = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b") if prefer_deep else ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
+        for gm in g_models:
+            if "_is_model_ready" in globals() and not _is_model_ready(f"grq:{gm}"):
                 continue
-            payload = {
-                "model": groq_model,
-                "messages": messages,
-                "temperature": 0.0,
-                "max_tokens": 1600,
-            }
+            payload = {"model": gm, "messages": msgs, "temperature": 0.15, "max_tokens": 1300 if prefer_deep else 800}
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
                 if resp.status_code >= 400:
-                    self.last_route_log[groq_model] = f"HTTP {resp.status_code}: {resp.text[:120]}"
-                    if resp.status_code in (429, 503):
-                        _mark_model_cooldown(groq_model, 120)
+                    if resp.status_code in (429, 503) and "_mark_model_cooldown" in globals():
+                        _mark_model_cooldown(f"grq:{gm}", 90)
                     continue
-                data = resp.json()
-                choices = data.get("choices") or []
+                choices = resp.json().get("choices") or []
                 if choices:
-                    text = choices[0].get("message", {}).get("content", "").strip()
-                    if text:
-                        self.last_status = f"OK:groq:{groq_model}"
-                        self.last_route_log[groq_model] = "OK (Groq LPU)"
-                        return clean_plain_text(text), f"{groq_model} (Groq)"
-            except Exception as e:
-                self.last_route_log[groq_model] = str(e)[:120]
+                    txt = ((choices[0].get("message") or {}).get("content") or "").strip()
+                    if txt:
+                        self.last_status = f"OK:groq:{gm}"
+                        return clean_plain_text(txt), f"{gm} (Groq)"
+            except Exception:
                 continue
         return None, ""
 
@@ -314,7 +350,7 @@ class FlagshipAIRouter:
         prefer_deep_reasoning: bool = False,
         role: str = "analysis", use_web_search: bool = False, prefer_fast_groq: bool = False,
     ) -> str:
-        order = [self._call_groq_backup, self._call_gemini_cascade] if prefer_fast_groq else [self._call_gemini_cascade, self._call_anthropic_cascade, self._call_groq_backup]
+        order = [self._call_groq_backup, self._call_gemini_cascade, self._call_backup_openai_compatible] if prefer_fast_groq else [self._call_gemini_cascade, self._call_anthropic_cascade, self._call_groq_backup, self._call_backup_openai_compatible]
         for fn in order:
             if fn == self._call_gemini_cascade:
                 res, engine_label = fn(
