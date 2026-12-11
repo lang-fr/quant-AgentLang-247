@@ -665,3 +665,11 @@ class InstitutionalExecutionEngine:
                 f"({', '.join(placed) if placed else 'Gagal: ' + ', '.join(errors)})"
             ),
         }
+
+def get_antimanip_context(symbol: str = 'XAUUSD', spread_points: float = 18.0, basis_usd: float = 0.8) -> dict:
+    if callable(globals().get('evaluate_antimanip_combo')):
+        try:
+            return evaluate_antimanip_combo(symbol=symbol, spread_points=spread_points, basis_usd=basis_usd)
+        except Exception as exc:
+            return {'symbol': symbol, 'gate_passed': False, 'error': str(exc)}
+    return {'symbol': symbol, 'gate_passed': False, 'error': 'gate_unavailable'}
