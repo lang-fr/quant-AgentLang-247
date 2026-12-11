@@ -195,14 +195,12 @@ def apply_approved_patch(patch_id: str) -> Tuple[bool, str]:
 
     return True, f"✅ Patch #{patch_id} berhasil diterapkan pada {clean_name} (backup tersimpan di _archive/)."
 
-
-
 def _run_groq_tools_turn(
     user_message: str,
     enriched_context: str = "",
     send_telegram_with_buttons_fn=None,
 ) -> str:
-    """Fallback Groq Function Calling saat Gemini 429 agar inspeksi file & tombol patch tetap jalan."""
+    """Fallback Groq Function Calling multi-model saat Gemini 429 agar inspeksi file & tombol patch tetap jalan."""
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     if not groq_key:
         return ""
@@ -283,28 +281,33 @@ def _run_groq_tools_turn(
         {"role": "user", "content": user_message},
     ]
     used_any_tool = False
+    models = ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant")
 
     for _ in range(5):
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                json={
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": messages,
-                    "tools": tools_schema,
-                    "tool_choice": "auto",
-                    "temperature": 0.1,
-                    "max_tokens": 1200,
-                },
-                timeout=25,
-            )
-            if r.status_code != 200:
-                print(f"[GROQ HANDS WARN] HTTP {r.status_code}: {r.text[:180]}")
-                return ""
-            choice = r.json()["choices"][0]["message"]
-        except Exception as e:
-            print(f"[GROQ HANDS ERR] {e}")
+        choice = None
+        for mdl in models:
+            try:
+                r = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": mdl,
+                        "messages": messages,
+                        "tools": tools_schema,
+                        "tool_choice": "auto",
+                        "temperature": 0.1,
+                        "max_tokens": 1200,
+                    },
+                    timeout=25,
+                )
+                if r.status_code == 200:
+                    choice = r.json()["choices"][0]["message"]
+                    break
+                print(f"[GROQ HANDS WARN] {mdl} HTTP {r.status_code}: {r.text[:140]}")
+            except Exception as e:
+                print(f"[GROQ HANDS ERR] {mdl}: {e}")
+
+        if choice is None:
             return ""
 
         tool_calls = choice.get("tool_calls") or []
