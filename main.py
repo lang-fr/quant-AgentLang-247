@@ -2170,18 +2170,19 @@ def telegram_polling_loop():
                                 "news", "berita", "kalender", "jadwal", "harga", "saldo", "testnet", "api", "cmc",
                                 "cme", "fedwatch", "trading", "economics", "indicator", "indikator", "coinglass", "whitehouse", "juice"
                             )
-                            is_casual = (len(words) <= 3 and all(w in casual_greetings for w in words)) or (
-                                len(words) <= 4 and not any(k in clean_q for k in market_kw) and "?" not in q
+                            has_market_topic = any(k in clean_q for k in market_kw) or any(
+                                w in clean_q for w in ("setup", "entry", "sinyal", "signal", "tp", "sl", "buy", "sell", "long", "short", "smc", "saldo", "analisa", "analisis", "berita", "news", "kalender", "jadwal", "harga")
                             )
+                            is_casual = not has_market_topic
                             is_setup = any(w in clean_q for w in (
                                 "setup", "entry", "sinyal", "signal", "tp", "sl", "buy", "sell", "long", "short", "smc", "saldo", "analisa", "analisis"
                             ))
                             if is_casual:
                                 casual_prompt = (
                                     f"RIWAYAT OBROLAN:\n{hist_block}\n\n"
-                                    f"SAPAAN USER: {q}\n\n"
-                                    "Balas santai, akrab, dan singkat (1-2 kalimat) pakai gaya cerdas khas AgentLang. "
-                                    "Jangan ceramah angka market karena user belum bertanya."
+                                    f"PESAN USER: {q}\n\n"
+                                    "Jawab secara natural, akrab, cerdas, dan langsung ke intinya dalam bahasa Indonesia yang luwes sesuai gaya user. "
+                                    "Kalau user cuma menyapa, balas singkat (1-2 kalimat). Kalau user bertanya bebas, diskusi, atau curhat, jawab tuntas dan enak diajak ngobrol."
                                 )
                                 ai_txt = ai_router.generate(
                                     prompt=casual_prompt, system_instruction=AGENTLANG_PERSONA_PROMPT,
@@ -2219,7 +2220,7 @@ def telegram_polling_loop():
                                     "- JANGAN sebut kata 'glitch' atau meragukan tahun 2026; langsung sajikan analisis presisi.\n"
                                     "- Jelaskan korelasi dampak secara realistis: penguatan USD/yield menekan XAUUSD & BTCUSDT, pelemahan USD memberi ruang rebound.\n"
                                     "- Rangkum dengan gaya Feynman yang ringkas, jernih, dan tuntas.\n\n"
-                                    f"{omni_ctx}"
+                                    f"{str(omni_ctx)[:2200]}"
                                 )
                                 ai_txt = ai_router.generate(
                                     prompt=gen_prompt, system_instruction=AGENTLANG_PERSONA_PROMPT,

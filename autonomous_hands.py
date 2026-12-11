@@ -200,7 +200,7 @@ def _run_groq_tools_turn(
     enriched_context: str = "",
     send_telegram_with_buttons_fn=None,
 ) -> str:
-    """Fallback Groq Function Calling multi-model saat Gemini 429 agar inspeksi file & tombol patch tetap jalan."""
+    """Fallback Groq Function Calling saat Gemini 429 agar baca file & tombol patch tetap jalan."""
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     if not groq_key:
         return ""
@@ -270,10 +270,10 @@ def _run_groq_tools_turn(
 
     sys_msg = (
         "Kamu adalah Autonomous Engineering Agent untuk bot trading Quant AgentLang. "
-        "Jika user meminta membaca file kode, mengecek log, menyimpan aturan SOP, atau membuat usulan patch kode, "
-        "WAJIB panggil tool yang tersedia terlebih dahulu. JANGAN PERNAH mengarang isi file tanpa membacanya dengan tool_inspect_project_file. "
-        "Untuk usulan patch, selalu panggil tool_propose_code_patch dengan target_snippet yang persis sama dari file asli agar tombol approval terkirim ke Telegram. "
-        "Jika user hanya bertanya soal harga pasar/analisa market biasa tanpa butuh aksi file/log/patch/memori, jangan panggil tool apa pun."
+        "Kalau user minta baca file kode, cek log, simpan SOP, atau bikin usulan patch kode, "
+        "WAJIB panggil tool yang tersedia dulu. JANGAN ngarang isi file tanpa baca pakai tool_inspect_project_file. "
+        "Untuk usulan patch, selalu panggil tool_propose_code_patch dengan target_snippet persis sama dari file asli supaya tombol approval terkirim ke Telegram. "
+        "Kalau user cuma ngobrol bebas atau tanya market biasa tanpa butuh aksi file/log/patch/memori, jangan panggil tool apa pun."
     )
 
     messages = [
@@ -281,11 +281,10 @@ def _run_groq_tools_turn(
         {"role": "user", "content": user_message},
     ]
     used_any_tool = False
-    models = ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant")
 
     for _ in range(5):
         choice = None
-        for mdl in models:
+        for mdl in ("llama-3.3-70b-versatile", "openai/gpt-oss-120b"):
             try:
                 r = requests.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -296,25 +295,22 @@ def _run_groq_tools_turn(
                         "tools": tools_schema,
                         "tool_choice": "auto",
                         "temperature": 0.1,
-                        "max_tokens": 1200,
+                        "max_tokens": 1100,
                     },
                     timeout=25,
                 )
                 if r.status_code == 200:
                     choice = r.json()["choices"][0]["message"]
                     break
-                print(f"[GROQ HANDS WARN] {mdl} HTTP {r.status_code}: {r.text[:140]}")
-            except Exception as e:
-                print(f"[GROQ HANDS ERR] {mdl}: {e}")
+            except Exception:
+                pass
 
         if choice is None:
             return ""
 
         tool_calls = choice.get("tool_calls") or []
         if not tool_calls:
-            if not used_any_tool:
-                return ""
-            return (choice.get("content") or "").strip()
+            return (choice.get("content") or "").strip() if used_any_tool else ""
 
         used_any_tool = True
         messages.append(choice)
@@ -326,19 +322,11 @@ def _run_groq_tools_turn(
                 args = {}
 
             if fn_name == "tool_inspect_project_file":
-                out = tool_inspect_project_file(
-                    args.get("filename", ""),
-                    args.get("start_line", 1),
-                    args.get("end_line", 120),
-                )
+                out = tool_inspect_project_file(args.get("filename", ""), args.get("start_line", 1), args.get("end_line", 120))
             elif fn_name == "tool_read_vps_logs":
                 out = tool_read_vps_logs(args.get("lines", 35))
             elif fn_name == "tool_save_memory_lesson":
-                out = tool_save_memory_lesson(
-                    args.get("lesson", ""),
-                    args.get("symbol", "ALL"),
-                    args.get("category", "sop_user"),
-                )
+                out = tool_save_memory_lesson(args.get("lesson", ""), args.get("symbol", "ALL"), args.get("category", "sop_user"))
             elif fn_name == "tool_propose_code_patch":
                 out = tool_propose_code_patch(
                     filename=args.get("filename", ""),
@@ -350,11 +338,7 @@ def _run_groq_tools_turn(
             else:
                 out = f"Tool {fn_name} tidak dikenal."
 
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc["id"],
-                "content": str(out)[:3500],
-            })
+            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(out)[:3000]})
 
     return ""
 
