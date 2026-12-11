@@ -274,3 +274,65 @@ def format_etf_whale_report(bundle: Dict[str, Any]) -> str:
 if __name__ == "__main__":
     import json
     print(json.dumps(collect_crypto_etf_whale_bundle(force_refresh=True), indent=2, default=str))
+
+
+def format_etf_focused_report(bundle: dict) -> str:
+    etf = bundle.get("btc_spot_etf_flow") or {}
+    cp = bundle.get("cryptopanic_sentiment") or {}
+    headers = etf.get("headers") or []
+    rows = etf.get("recent_table_rows") or []
+
+    out = ["🏦 FOKUS ETF BITCOIN SPOT & SENTIMEN INSTITUSIONAL:"]
+    if headers:
+        norm_hdr = []
+        gs_seen = 0
+        for h in headers:
+            if str(h).strip().lower() == "grayscale":
+                gs_seen += 1
+                norm_hdr.append("Grayscale (GBTC)" if gs_seen == 1 else "Grayscale (Mini/BTC)")
+            else:
+                norm_hdr.append(str(h).strip())
+        out.append("- Kolom: " + " | ".join(norm_hdr))
+    for r in rows[-4:]:
+        out.append("- " + str(r).strip())
+
+    overall = cp.get("overall_sentiment", "N/A")
+    bull = cp.get("bull_count", 0)
+    bear = cp.get("bear_count", 0)
+    out.append(f"\n📰 Sentimen Berita ETF/Kripto ({overall} | Bull:{bull} Bear:{bear}):")
+    for item in (cp.get("items") or [])[:4]:
+        if isinstance(item, dict):
+            out.append(f"- [{item.get('sentiment', 'NEUTRAL')}] {item.get('title', '')}")
+        else:
+            out.append(f"- {str(item)}")
+    return "\n".join(out)
+
+
+def format_whale_focused_report(bundle: dict) -> str:
+    cx = bundle.get("ccxt_multi_exchange") or {}
+    wh = bundle.get("btc_onchain_whales") or {}
+    min_btc = wh.get("min_btc", 50.0)
+
+    out = ["🐋 FOKUS WHALE MEMPOOL, FUNDING & SPREAD DERIVATIF:"]
+    spread = cx.get("spread_usd", "N/A")
+    out.append(f"\n⚖️ Cross-Exchange BTC Funding & Spread (Spread: {spread}):")
+    for ex_row in (cx.get("exchanges") or []):
+        if isinstance(ex_row, dict):
+            out.append(
+                f"- {str(ex_row.get('exchange', '')).upper()}: "
+                f"{ex_row.get('last_price', 'N/A')} | Funding: {ex_row.get('funding_rate_pct', 'N/A')}"
+            )
+        else:
+            out.append(f"- {str(ex_row)}")
+
+    out.append(f"\n⛓️ On-Chain Whale Mempool (>= {min_btc} BTC):")
+    txs = wh.get("transactions") or wh.get("whales") or []
+    if txs:
+        for t in txs[:5]:
+            if isinstance(t, dict):
+                out.append(f"- {t.get('btc', t.get('amount', 'N/A'))} BTC (tx {t.get('txid', t.get('hash', ''))})")
+            else:
+                out.append(f"- {str(t)}")
+    else:
+        out.append("- Tidak ada transaksi whale >= threshold pada batch mempool saat ini.")
+    return "\n".join(out)
