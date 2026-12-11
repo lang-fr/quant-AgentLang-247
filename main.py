@@ -2085,7 +2085,7 @@ def telegram_polling_loop():
                         send_telegram("Modul crypto_etf_whale_intel belum aktif.")
                     else:
                         send_telegram("⏳ Mengambil data Farside BTC Spot ETF, CryptoPanic, CCXT Funding & Whale...")
-                        threading.Thread(target=lambda: send_telegram(crypto_etf_whale_intel.format_etf_whale_report(crypto_etf_whale_intel.collect_crypto_etf_whale_bundle(force_refresh=True))), daemon=True).start()
+                        threading.Thread(target=lambda: send_telegram(crypto_etf_whale_intel.format_etf_whale_report, format_etf_focused_report, format_whale_focused_report(crypto_etf_whale_intel.collect_crypto_etf_whale_bundle(force_refresh=True))), daemon=True).start()
                 elif low == "/cot":
                     if cftc_cot_gold is None:
                         send_telegram("Modul cftc_cot_gold belum aktif.")
