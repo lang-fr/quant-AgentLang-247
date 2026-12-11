@@ -336,3 +336,103 @@ def format_whale_focused_report(bundle: dict) -> str:
     else:
         out.append("- Tidak ada transaksi whale >= threshold pada batch mempool saat ini.")
     return "\n".join(out)
+
+
+# === ALIGNED FOCUSED FORMATTERS ===
+def _format_grayscale_headers(headers: list) -> list:
+    out = []
+    gs_idx = 0
+    for h in (headers or []):
+        s = str(h).strip()
+        if s.lower() == "grayscale":
+            gs_idx += 1
+            out.append("Grayscale (GBTC)" if gs_idx == 1 else "Grayscale (Mini/BTC)")
+        else:
+            out.append(s)
+    return out
+
+
+def format_etf_focused_report(bundle: dict) -> str:
+    etf = (bundle or {}).get("btc_spot_etf_flow") or {}
+    cp = (bundle or {}).get("cryptopanic_sentiment") or {}
+
+    etf_status = etf.get("status", "UNKNOWN")
+    headers = _format_grayscale_headers(etf.get("headers") or [])
+    rows = etf.get("recent_rows") or etf.get("recent_table_rows") or []
+
+    lines = [f"🏦 FOKUS ETF BITCOIN SPOT & SENTIMEN INSTITUSIONAL (ETF: {etf_status}):"]
+    if headers:
+        lines.append("- Kolom: " + " | ".join(headers))
+    if rows:
+        for r in rows[-4:]:
+            lines.append("- " + str(r).strip())
+    else:
+        lines.append(f"- Data tabel Farside belum tersedia (status: {etf_status}).")
+
+    overall = cp.get("overall_sentiment", "N/A")
+    bull = cp.get("bullish_count", cp.get("bull_count", 0))
+    bear = cp.get("bearish_count", cp.get("bear_count", 0))
+    lines.append(f"\n📰 Sentimen Berita ETF/Kripto ({overall} | Bull:{bull} Bear:{bear}):")
+
+    items = cp.get("headlines") or cp.get("items") or []
+    if items:
+        for it in items[:5]:
+            if isinstance(it, dict):
+                tag = it.get("sentiment", "NEUTRAL")
+                title = it.get("title", "")
+                src_name = it.get("source", "")
+                suffix = f" ({src_name})" if src_name else ""
+                lines.append(f"- [{tag}] {title}{suffix}")
+            else:
+                lines.append(f"- {str(it)}")
+    else:
+        lines.append("- Tidak ada headline berita terbaru.")
+
+    return "\n".join(lines)
+
+
+def format_whale_focused_report(bundle: dict) -> str:
+    cx = (bundle or {}).get("ccxt_multi_exchange") or {}
+    wh = (bundle or {}).get("btc_onchain_whales") or {}
+
+    spread = cx.get("cross_exchange_spread_usd", cx.get("spread_usd", "N/A"))
+    spread_txt = f"${spread}" if isinstance(spread, (int, float)) else str(spread)
+
+    lines = [
+        "🐋 FOKUS WHALE MEMPOOL, FUNDING & SPREAD DERIVATIF:",
+        f"\n⚖️ Cross-Exchange BTC Funding & Spread (Spread: {spread_txt}):",
+    ]
+
+    ex_map = cx.get("exchanges") or {}
+    if isinstance(ex_map, dict) and ex_map:
+        for ex_name, info in ex_map.items():
+            if isinstance(info, dict):
+                last_px = info.get("last", info.get("last_price", "N/A"))
+                px_txt = f"${last_px:,.2f}" if isinstance(last_px, (int, float)) else str(last_px)
+                fr = info.get("funding_rate_pct", "N/A")
+                fr_txt = f"{fr}%" if isinstance(fr, (int, float)) and not str(fr).endswith("%") else str(fr)
+                lines.append(f"- {str(ex_name).upper()}: {px_txt} | Funding: {fr_txt}")
+            else:
+                lines.append(f"- {str(ex_name).upper()}: {str(info)}")
+    elif isinstance(ex_map, list) and ex_map:
+        for ex_row in ex_map:
+            lines.append("- " + str(ex_row))
+    else:
+        lines.append("- Data multi-exchange belum tersedia.")
+
+    min_btc = wh.get("threshold_btc", wh.get("min_btc", 50.0))
+    lines.append(f"\n⛓️ On-Chain Whale Mempool (>= {min_btc} BTC):")
+
+    txs = wh.get("whales") or wh.get("transactions") or []
+    if txs:
+        for t in txs[:5]:
+            if isinstance(t, dict):
+                amt = t.get("btc", t.get("amount", "N/A"))
+                txid = t.get("txid", t.get("hash", ""))
+                lines.append(f"- {amt} BTC (tx {txid})")
+            else:
+                lines.append(f"- {str(t)}")
+    else:
+        lines.append(f"- Tidak ada transaksi whale >= {min_btc} BTC terdeteksi saat ini (status: {wh.get('status', 'OK')}).")
+
+    return "\n".join(lines)
