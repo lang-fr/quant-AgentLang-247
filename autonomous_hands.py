@@ -196,6 +196,166 @@ def apply_approved_patch(patch_id: str) -> Tuple[bool, str]:
     return True, f"✅ Patch #{patch_id} berhasil diterapkan pada {clean_name} (backup tersimpan di _archive/)."
 
 
+
+def _run_groq_tools_turn(
+    user_message: str,
+    enriched_context: str = "",
+    send_telegram_with_buttons_fn=None,
+) -> str:
+    """Fallback Groq Function Calling saat Gemini 429 agar inspeksi file & tombol patch tetap jalan."""
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        return ""
+
+    tools_schema = [
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_inspect_project_file",
+                "description": "Membaca isi file kode Python asli di folder proyek bot.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filename": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                    },
+                    "required": ["filename"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_read_vps_logs",
+                "description": "Membaca log terbaru agentlang.service di VPS.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"lines": {"type": "integer"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_save_memory_lesson",
+                "description": "Menyimpan aturan SOP atau pelajaran trading baru ke SQLite.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "lesson": {"type": "string"},
+                        "symbol": {"type": "string"},
+                        "category": {"type": "string"},
+                    },
+                    "required": ["lesson"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_propose_code_patch",
+                "description": "Mengajukan patch kode Python, uji sintaks AST, dan mengirim tombol inline Approve/Reject ke Telegram.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filename": {"type": "string"},
+                        "target_snippet": {"type": "string"},
+                        "replacement_snippet": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["filename", "target_snippet", "replacement_snippet", "reason"],
+                },
+            },
+        },
+    ]
+
+    sys_msg = (
+        "Kamu adalah Autonomous Engineering Agent untuk bot trading Quant AgentLang. "
+        "Jika user meminta membaca file kode, mengecek log, menyimpan aturan SOP, atau membuat usulan patch kode, "
+        "WAJIB panggil tool yang tersedia terlebih dahulu. JANGAN PERNAH mengarang isi file tanpa membacanya dengan tool_inspect_project_file. "
+        "Untuk usulan patch, selalu panggil tool_propose_code_patch dengan target_snippet yang persis sama dari file asli agar tombol approval terkirim ke Telegram. "
+        "Jika user hanya bertanya soal harga pasar/analisa market biasa tanpa butuh aksi file/log/patch/memori, jangan panggil tool apa pun."
+    )
+
+    messages = [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": user_message},
+    ]
+    used_any_tool = False
+
+    for _ in range(5):
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": messages,
+                    "tools": tools_schema,
+                    "tool_choice": "auto",
+                    "temperature": 0.1,
+                    "max_tokens": 1200,
+                },
+                timeout=25,
+            )
+            if r.status_code != 200:
+                print(f"[GROQ HANDS WARN] HTTP {r.status_code}: {r.text[:180]}")
+                return ""
+            choice = r.json()["choices"][0]["message"]
+        except Exception as e:
+            print(f"[GROQ HANDS ERR] {e}")
+            return ""
+
+        tool_calls = choice.get("tool_calls") or []
+        if not tool_calls:
+            if not used_any_tool:
+                return ""
+            return (choice.get("content") or "").strip()
+
+        used_any_tool = True
+        messages.append(choice)
+        for tc in tool_calls:
+            fn_name = tc["function"]["name"]
+            try:
+                args = json.loads(tc["function"].get("arguments") or "{}")
+            except Exception:
+                args = {}
+
+            if fn_name == "tool_inspect_project_file":
+                out = tool_inspect_project_file(
+                    args.get("filename", ""),
+                    args.get("start_line", 1),
+                    args.get("end_line", 120),
+                )
+            elif fn_name == "tool_read_vps_logs":
+                out = tool_read_vps_logs(args.get("lines", 35))
+            elif fn_name == "tool_save_memory_lesson":
+                out = tool_save_memory_lesson(
+                    args.get("lesson", ""),
+                    args.get("symbol", "ALL"),
+                    args.get("category", "sop_user"),
+                )
+            elif fn_name == "tool_propose_code_patch":
+                out = tool_propose_code_patch(
+                    filename=args.get("filename", ""),
+                    target_snippet=args.get("target_snippet", ""),
+                    replacement_snippet=args.get("replacement_snippet", ""),
+                    reason=args.get("reason", ""),
+                    send_telegram_with_buttons_fn=send_telegram_with_buttons_fn,
+                )
+            else:
+                out = f"Tool {fn_name} tidak dikenal."
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": str(out)[:3500],
+            })
+
+    return ""
+
+
 def run_autonomous_agent_turn(
     user_message: str,
     enriched_context: str = "",
@@ -207,7 +367,7 @@ def run_autonomous_agent_turn(
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return ""
+        return _run_groq_tools_turn(user_message, enriched_context, send_telegram_with_buttons_fn)
 
     tool_declarations = [{
         "functionDeclarations": [
@@ -304,13 +464,13 @@ def run_autonomous_agent_turn(
         try:
             r = requests.post(url, json=payload, timeout=35)
             if r.status_code >= 400:
-                return ""
+                return _run_groq_tools_turn(user_message, enriched_context, send_telegram_with_buttons_fn)
             data = r.json()
             cand = (data.get("candidates") or [{}])[0]
             model_content = cand.get("content") or {}
             parts = model_content.get("parts") or []
             if not parts:
-                return ""
+                return _run_groq_tools_turn(user_message, enriched_context, send_telegram_with_buttons_fn)
 
             fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             if not fn_calls:
@@ -348,12 +508,12 @@ def run_autonomous_agent_turn(
                 })
             contents.append({"role": "user", "parts": fn_responses})
         except Exception:
-            return ""
+            return _run_groq_tools_turn(user_message, enriched_context, send_telegram_with_buttons_fn)
 
     _gf = _groq_fallback_chat(prompt_body, sys_inst)
     if _gf:
         return _gf
-    return ""
+    return _run_groq_tools_turn(user_message, enriched_context, send_telegram_with_buttons_fn)
 
 def _groq_fallback_chat(prompt_txt: str, sys_txt: str) -> str:
     gkey = os.getenv('GROQ_API_KEY', '').strip()
