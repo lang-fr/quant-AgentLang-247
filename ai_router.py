@@ -181,7 +181,7 @@ class FlagshipAIRouter:
         }
         payload: Dict[str, Any] = {
             "model": model_name,
-            "max_tokens": 2048,
+            "max_tokens": 2400,
             "temperature": 0.0,
             "messages": [{"role": "user", "content": prompt}],
         }
@@ -239,7 +239,7 @@ class FlagshipAIRouter:
                         {"role": "user", "content": prompt[:8000]},
                     ],
                     "temperature": 0.2,
-                    "max_tokens": 1200,
+                    "max_tokens": 2400,
                 },
                 timeout=15,
             )
@@ -271,7 +271,7 @@ class FlagshipAIRouter:
                         {"role": "user", "content": prompt[:8000]},
                     ],
                     "temperature": 0.0,
-                    "max_tokens": 1200,
+                    "max_tokens": 2400,
                 },
                 timeout=15,
             )
@@ -301,7 +301,7 @@ class FlagshipAIRouter:
         for gm in g_models:
             if "_is_model_ready" in globals() and not _is_model_ready(f"grq:{gm}"):
                 continue
-            payload = {"model": gm, "messages": msgs, "temperature": 0.15, "max_tokens": 1300 if prefer_deep else 800}
+            payload = {"model": gm, "messages": msgs, "temperature": 0.15, "max_tokens": 2400 if prefer_deep else 800}
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
                 if resp.status_code >= 400:

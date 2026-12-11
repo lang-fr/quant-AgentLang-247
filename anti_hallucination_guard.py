@@ -44,7 +44,7 @@ BANNED_FALLBACK_PHRASES = (
 SAFE_SOP_CONSTANTS: set[float] = {
     0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
     12.0, 13.0, 14.0, 15.0, 20.0, 21.0, 24.0, 30.0, 45.0, 50.0, 60.0,
-    61.8, 70.5, 75.0, 78.6, 80.0, 100.0, 200.0, 247.0, 360.0, 500.0,
+    0.382, 0.618, 0.705, 0.786, 1.272, 1.618, 2.618, 61.8, 70.5, 75.0, 78.6, 80.0, 100.0, 200.0, 247.0, 360.0, 500.0,
     1000.0, 2025.0, 2026.0, 2027.0, 10000.0, 100000.0,
 }
 
@@ -408,7 +408,7 @@ def audit_llm_response_against_facts(
             continue
 
         # Toleransi ketat untuk angka <= 100 (yields, persentase, VIX) dan proporsional untuk angka > 100
-        tol = max(val * 0.015, 0.05) if val <= 100.0 else max(val * tolerance_pct, 1.0)
+        tol = max(val * 0.015, 0.05) if val <= 10.0 else max(val * tolerance_pct, 1.0)
         if not any(abs(val - ref) <= tol for ref in allowed):
             fake_numbers.append(val)
 

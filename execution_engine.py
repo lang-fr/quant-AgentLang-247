@@ -473,7 +473,8 @@ class InstitutionalExecutionEngine:
                 for sym_try in ("XAUUSD", "#GOLD", "XAUUSDm"):
                     sr = requests.get(f"{base_url}/symbols/{sym_try}/current-price", headers=headers, timeout=8)
                     if sr.status_code == 200:
-                        d = sr.json() or {}
+                        raw_d = sr.json()
+                        d = (raw_d[0] if raw_d and isinstance(raw_d[0], dict) else {}) if isinstance(raw_d, list) else (raw_d if isinstance(raw_d, dict) else {})
                         bid = float(d.get("bid", 0.0) or 0.0)
                         ask = float(d.get("ask", 0.0) or 0.0)
                         if bid > 0 and ask > 0:
@@ -483,6 +484,8 @@ class InstitutionalExecutionEngine:
                 r_ord = requests.get(f"{base_url}/orders", headers=headers, timeout=10)
                 if r_ord.status_code == 200 and isinstance(r_ord.json(), list):
                     for o in r_ord.json():
+                        if not isinstance(o, dict):
+                            continue
                         oid = str(o.get("id", ""))
                         comment = str(o.get("comment", ""))
                         if not oid or ("QuantLang" not in comment and "L" not in comment):

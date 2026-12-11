@@ -1919,6 +1919,79 @@ def _build_compact_omni_context(user_q: str) -> str:
     return "\n\n".join(blocks)[:7800]
 
 
+def _get_live_wib_news_and_calendar_bundle() -> str:
+    """Mengambil tanggal/jam WIB aktual, kalender ekonomi lintas mata uang, dan breaking news resmi."""
+    import datetime as _dt
+    import pytz as _pytz
+    _wib = _pytz.timezone("Asia/Jakarta")
+    _now = _dt.datetime.now(_wib)
+    now_str = _now.strftime("%A, %d %B %Y %H:%M:%S WIB")
+    today_ymd = _now.strftime("%Y-%m-%d")
+    tom_ymd = (_now + _dt.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    out = [f"[WAKTU_AKTUAL_WIB]: {now_str} (Tahun sekarang: {_now.year})"]
+
+    # 1. Kalender Ekonomi (ForexFactory JSON dengan fallback cache)
+    events_found = []
+    try:
+        for u in ("https://nfs.faireconomy.media/ff_calendar_thisweek.json", "https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.json"):
+            r = requests.get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+            if r.status_code == 200 and r.json():
+                for ev in r.json():
+                    imp = str(ev.get("impact", "")).strip()
+                    if imp not in ("High", "Medium"):
+                        continue
+                    d_raw = str(ev.get("date", "")).strip()
+                    if not d_raw:
+                        continue
+                    try:
+                        dt_wib = _dt.datetime.fromisoformat(d_raw).astimezone(_wib)
+                        ymd = dt_wib.strftime("%Y-%m-%d")
+                        jam = dt_wib.strftime("%d %b %H:%M WIB")
+                    except Exception:
+                        ymd = d_raw[:10]
+                        jam = d_raw
+                    if ymd in (today_ymd, tom_ymd):
+                        star = "⭐⭐⭐ HIGH" if imp == "High" else "⭐⭐ MED"
+                        events_found.append(
+                            f"- [{jam}] [{ev.get('country','')}] [{star}] {ev.get('title','')} | Act: {ev.get('actual') or 'Belum rilis'} | Fct: {ev.get('forecast') or '-'} | Prv: {ev.get('previous') or '-'}"
+                        )
+                break
+    except Exception:
+        pass
+
+    if events_found:
+        out.append("[KALENDER_EKONOMI_HARI_INI_&_BESOK]:\n" + "\n".join(events_found[:15]))
+    else:
+        out.append("[KALENDER_EKONOMI_HARI_INI_&_BESOK]: Belum ada jadwal High/Medium baru yang masuk atau feed kalender sedang cooldown.")
+
+    # 2. Breaking News Resmi (FinancialJuice, FederalReserve, WhiteHouse, ForexLive)
+    try:
+        f_obj = globals().get("feeds")
+        if f_obj and hasattr(f_obj, "check_usd_news_blackout"):
+            b_act, b_ev = f_obj.check_usd_news_blackout()
+            out.append(f"[NEWS_BLACKOUT_USD_45M]: {'AKTIF ' + str(b_ev) if b_act else 'AMAN'}")
+        if f_obj and hasattr(f_obj, "fetch_realtime_breaking_news"):
+            hls = f_obj.fetch_realtime_breaking_news(limit=7) or []
+            hl_list = []
+            for h in hls[:7]:
+                if isinstance(h, dict):
+                    pub = str(h.get("published") or now_str).strip()
+                    src = str(h.get("source") or "OfficialWire").strip()
+                    ttl = str(h.get("title") or "").strip()
+                    if ttl:
+                        hl_list.append(f"- [{pub}] [{src}] {ttl}")
+                else:
+                    hl_list.append(f"- {str(h)[:180]}")
+            if hl_list:
+                out.append("[BREAKING_NEWS_TERBARU_BER_TANGGAL]:\n" + "\n".join(hl_list))
+    except Exception:
+        pass
+
+    return "\n\n".join(out)
+
+
+
 def telegram_polling_loop():
     if not TELEGRAM_BOT_TOKEN:
         print("TELEGRAM_BOT_TOKEN kosong, listener tidak dijalankan.")
@@ -2146,102 +2219,92 @@ def telegram_polling_loop():
                         threading.Thread(target=run_hub_cmd, daemon=True).start()
                 else:
                     def reply_chat(q=text):
-                        _EARLY_PING_WORDS = {'bro', 'bang', 'min', 'bot', 'tes', 'test', 'ping', 'halo', 'hi', 'p'}
-                        if str(q or '').strip().lower() in _EARLY_PING_WORDS:
-                            send_telegram('🤖 AgentLang aktif & online (Gemini router OK). Kirim /report, /hub xau, /hub btc, /etf, /cot, /audit, foto chart, atau pertanyaan riset.')
-                            return
                         try:
-                            if any(w in str(q or "").lower() for w in ("glitch", "feed jadwalnya kosong", "tidak ada event ekonomi spesifik")):
-                                CHAT_HISTORY.clear()
-                            hist_lines = [f"{m['role']}: {m['text']}" for m in CHAT_HISTORY[-4:]]
-                            hist_block = "\n".join(hist_lines) if hist_lines else "(Awal obrolan)"
-                            clean_q = re.sub(r"[^a-z0-9\s]", "", q.lower()).strip()
-                            words = clean_q.split()
-                            casual_greetings = {
-                                "woy", "woi", "oy", "oi", "bro", "bos", "boss", "halo", "hallo", "hai", "hi", "hey",
-                                "p", "ping", "tes", "test", "pagi", "siang", "sore", "malam", "apa kabar", "gimana",
-                                "oke", "ok", "siap", "mantap", "sip", "gas", "gass", "lanjut", "yoi", "iya", "ya",
-                                "hm", "hmm", "wkwk", "wkwkwk", "haha", "anjir", "anjay"
-                            }
-                            market_kw = (
-                                "xau", "gold", "emas", "btc", "bitcoin", "eth", "sol", "coin", "koin", "crypto", "kripto",
-                                "dxy", "usd", "market", "pasar", "analisa", "analisis", "setup", "entry", "sell", "buy",
-                                "long", "short", "tp", "sl", "smc", "fomc", "nfp", "cpi", "pce", "fed", "yield",
-                                "news", "berita", "kalender", "jadwal", "harga", "saldo", "testnet", "api", "cmc",
-                                "cme", "fedwatch", "trading", "economics", "indicator", "indikator", "coinglass", "whitehouse", "juice"
-                            )
-                            has_market_topic = any(k in clean_q for k in market_kw) or any(
-                                w in clean_q for w in ("setup", "entry", "sinyal", "signal", "tp", "sl", "buy", "sell", "long", "short", "smc", "saldo", "analisa", "analisis", "berita", "news", "kalender", "jadwal", "harga")
-                            )
-                            is_casual = not has_market_topic
-                            is_setup = any(w in clean_q for w in (
-                                "setup", "entry", "sinyal", "signal", "tp", "sl", "buy", "sell", "long", "short", "smc", "saldo", "analisa", "analisis"
-                            ))
-                            if is_casual:
-                                casual_prompt = (
-                                    f"RIWAYAT OBROLAN:\n{hist_block}\n\n"
-                                    f"PESAN USER: {q}\n\n"
-                                    "Jawab secara natural, akrab, cerdas, dan langsung ke intinya dalam bahasa Indonesia yang luwes sesuai gaya user. "
-                                    "Kalau user cuma menyapa, balas singkat (1-2 kalimat). Kalau user bertanya bebas, diskusi, atau curhat, jawab tuntas dan enak diajak ngobrol."
+                            q_clean = str(q or "").strip()
+                            if not q_clean:
+                                return
+                            q_low = q_clean.lower()
+                            now_wib_str = datetime.datetime.now(WIB).strftime("%d %b %Y %H:%M WIB")
+                    
+                            setup_kw = r"\b(setup|entry|analisa|analisis|sinyal|signal|xau|xauusd|gold|emas|btc|btcusdt|bitcoin|eth|sol|buy|sell|long|short|tp|sl|smc|ict|fvg|ote|orderflow|9tf|saldo|posisi|lot|risk|sweep|mss|choch|cek)\b"
+                            news_kw = r"\b(berita|news|kalender|calendar|calender|fomc|cpi|nfp|pce|fed|powell|trump|yield|dxy|suku bunga|inflasi|resesi|perang|tarif|makro|macro|jadwal|rilis|impact|bintang)\b"
+                    
+                            is_setup = bool(re.search(setup_kw, q_low))
+                            is_news = (not is_setup) and bool(re.search(news_kw, q_low))
+                    
+                            hist_slice = CHAT_HISTORY[-4:] if "CHAT_HISTORY" in globals() else []
+                            hist_txt = "\n".join(f"{m.get('role','User')}: {str(m.get('text',''))[:200]}" for m in hist_slice)
+                    
+                            ai_txt = ""
+                            ai_eng = "AgentLang AI"
+                    
+                            if not is_setup and not is_news:
+                                sys_msg = (
+                                    f"Waktu aktual sekarang: {now_wib_str}. "
+                                    "Kamu adalah AgentLang, partner ngobrol dan strategist quant trading yang cerdas, santai, dan asik. "
+                                    "Pahami bahasa gaul Indonesia dan tulisan typo user secara natural. "
+                                    "Jawab singkat, jelas, dan nyambung (1-3 paragraf pendek). DILARANG mengarang harga pasar atau berita."
                                 )
                                 ai_txt = ai_router.generate(
-                                    prompt=casual_prompt, system_instruction=AGENTLANG_PERSONA_PROMPT,
-                                    prefer_deep_reasoning=False, role="analysis", use_web_search=False
+                                    prompt=f"RIWAYAT:\n{hist_txt}\n\nUSER: {q_clean}",
+                                    system_instruction=sys_msg,
+                                    prefer_deep_reasoning=False,
+                                    role="analysis",
                                 )
                                 ai_eng = getattr(ai_router, "analysis_engine", "AgentLang Chat")
-                            elif is_setup:
-                                intel_7 = web_intel_engine.collect_7_sources_intel(q)
-                                sys_bundle = collect_live_system_api_bundle(q)
-                                setup_prompt = (
-                                    f"RIWAYAT OBROLAN:\n{hist_block}\n\n"
-                                    f"PERMINTAAN USER: {q}\n\n"
-                                    "INSTRUKSI WAJIB:\n"
-                                    "1. Rangkum dulu data Historis -> Forecast -> Real-time dari [INTEL_7_SUMBER] untuk menjelaskan kemana arah news condong sebelum rilis.\n"
-                                    "2. Gabungkan arah makro & klaster likuiditas CoinGlass tersebut dengan hasil [DATA_SISTEM_&_API] untuk memberikan setup terbaik (atau jelaskan jika statusnya WAIT_STRUCTURE/HOLD beserta level pantauannya tanpa mengarang angka).\n"
-                                    "3. Gunakan gaya bahasa Feynman yang mudah dicerna & enak diceritakan ulang.\n\n"
-                                    f"[INTEL_7_SUMBER_&_PRE_NEWS_BIAS]:\n{json.dumps(intel_7, default=str)}\n\n"
-                                    f"[DATA_SISTEM_&_API]:\n{json.dumps(sys_bundle, default=str)}"
-                                )
-                                ai_txt, ai_eng = ask_ai_router(
-                                    setup_prompt, system_instruction=AGENTLANG_PERSONA_PROMPT,
-                                    deep=True, verified_context=setup_prompt
-                                )
-                            else:
-                                omni_ctx = _build_compact_omni_context(q)
-                                gen_prompt = (
-                                    f"RIWAYAT OBROLAN:\n{hist_block}\n\n"
-                                    f"PERTANYAAN USER: {q}\n\n"
-                                    "INSTRUKSI WAJIB:\n"
-                                    "- PERHATIKAN [WAKTU_SISTEM_AKTUAL] di bawah: hari ini benar-benar tahun 2026 (REAL-TIME). JANGAN PERNAH menganggap tahun 2026 sebagai glitch, masa depan, atau salah tahun!\n"
-                                    "- Jawab bebas, langsung, & tuntas dengan menggabungkan [DATA_SISTEM_INTERNAL], [BREAKING_NEWS_FEEDS], [LIVE_WEB_SEARCH], [INTEL_7_SUMBER], dan Google Search grounding.\n"
-                                    "- ATURAN FORMAT TELEGRAM WAJIB: JANGAN gunakan tabel Markdown (|---|) karena pecah di layar HP, dan JANGAN gunakan simbol < atau > karena terhapus filter HTML (tulis kata 'lebih tinggi dari' atau 'lebih rendah dari'). Gunakan daftar bernomor per event yang rapi.\n"
-                                    "- WAJIB pakai angka harga dari [HARGA_LIVE_REALTIME] di baris teratas; DILARANG mengambil angka harga dari artikel berita.\n"
-                                    "- WAJIB ambil jadwal, Actual, Forecast, dan Previous langsung dari [KALENDER_PRESISI_13_CCY] atau [KALENDER_MAKRO_LIVE] tanpa mengarang atau mengosongkan angka yang sudah ada di sana.\n"
-                                    "- JANGAN sebut kata 'glitch' atau meragukan tahun 2026; langsung sajikan analisis presisi.\n"
-                                    "- Jelaskan korelasi dampak secara realistis: penguatan USD/yield menekan XAUUSD & BTCUSDT, pelemahan USD memberi ruang rebound.\n"
-                                    "- Rangkum dengan gaya Feynman yang ringkas, jernih, dan tuntas.\n\n"
-                                    f"{str(omni_ctx)[:2200]}"
+                                if not str(ai_txt or "").strip():
+                                    ai_txt = f"Sori Bro, jalur AI lagi kena jeda limit sesaat ({now_wib_str}). Coba kirim ulang chat-nya ya!"
+                                    ai_eng = "Chat Standby"
+                    
+                            elif is_news:
+                                live_bundle = _get_live_wib_news_and_calendar_bundle()
+                                sys_msg = (
+                                    f"Waktu aktual sekarang adalah {now_wib_str}. "
+                                    "ATURAN WAJIB: Gunakan HANYA data kalender ekonomi dan breaking news aktual di bawah ini. "
+                                    "DILARANG KERAS mengarang tanggal lama (seperti Feb/Mar 2026) atau angka yang tidak ada di data. "
+                                    "Sebutkan tanggal & jam WIB, Actual, Forecast, Previous, dan dampaknya ke DXY, XAUUSD, dan BTCUSDT secara jelas."
                                 )
                                 ai_txt = ai_router.generate(
-                                    prompt=gen_prompt, system_instruction=AGENTLANG_PERSONA_PROMPT,
-                                    prefer_deep_reasoning=False, role="analysis", use_web_search=True
+                                    prompt=f"USER: {q_clean}\n\n{live_bundle[:5500]}",
+                                    system_instruction=sys_msg,
+                                    prefer_deep_reasoning=False,
+                                    role="analysis",
                                 )
-                                ai_eng = getattr(ai_router, "analysis_engine", "AgentLang Omni Search")
-                            if (not ai_txt) or (not str(ai_txt).strip()) or ("gangguan koneksi" in str(ai_txt).lower()) or ("rate limit" in str(ai_txt).lower()):
-                                ai_txt = _build_local_chat_fallback(q)
-                                ai_eng = "Local Fallback Cache"
-                            CHAT_HISTORY.append({"role": "User", "text": q})
-                            CHAT_HISTORY.append({"role": "AgentLang", "text": str(ai_txt)[:600]})
-                            if len(CHAT_HISTORY) > 8:
-                                del CHAT_HISTORY[:2]
-                            send_telegram(f"{ai_txt}\n\n[AgentLang | {ai_eng}]")
+                                ai_eng = getattr(ai_router, "analysis_engine", "AgentLang Macro")
+                                if not str(ai_txt or "").strip():
+                                    ai_txt = f"📰 Data Berita & Kalender Real-Time ({now_wib_str})\n\n{live_bundle[:3300]}"
+                                    ai_eng = "Verified System Feed"
+                    
+                            else:
+                                enriched_q = build_enriched_chat_query(q_clean)
+                                live_bundle = _get_live_wib_news_and_calendar_bundle()
+                                full_ctx = f"{live_bundle[:2500]}\n\n{enriched_q[:4500]}"
+                                base_guard = globals().get("STRICT_GROUNDING_SYSTEM_PROMPT", "")
+                                sys_msg = (
+                                    f"{base_guard}\nWaktu aktual: {now_wib_str}. "
+                                    "Gunakan HANYA angka harga live, skor, dan level dari data sistem di bawah. Wajib cek 9TF & SOP (skor >= 75, RR >= 1:2.5). Jika syarat belum valid, nyatakan WAIT / NO TRADE."
+                                )
+                                ai_txt = ai_router.generate(
+                                    prompt=f"PERMINTAAN: {q_clean}\n\n{full_ctx}",
+                                    system_instruction=sys_msg,
+                                    prefer_deep_reasoning=True,
+                                    role="setup",
+                                )
+                                ai_eng = getattr(ai_router, "setup_engine", getattr(ai_router, "analysis_engine", "AgentLang Quant"))
+                                if (not ai_txt) or (not str(ai_txt).strip()) or ("gangguan koneksi" in str(ai_txt).lower()):
+                                    ai_txt = _build_local_chat_fallback(q_clean)
+                                    ai_eng = "Local Fallback Cache"
+                    
+                            if "CHAT_HISTORY" in globals():
+                                CHAT_HISTORY.append({"role": "User", "text": q_clean})
+                                CHAT_HISTORY.append({"role": "AgentLang", "text": str(ai_txt)[:500]})
+                                if len(CHAT_HISTORY) > 8:
+                                    del CHAT_HISTORY[:2]
+                    
+                            send_telegram(f"🕒 {now_wib_str}\n{ai_txt}\n\n[AgentLang | {ai_eng}]")
                         except Exception as _ce:
                             print(f"[CHAT ERR] {_ce}")
-                            try:
-                                _fb = _build_local_chat_fallback(q)
-                                send_telegram(f"{_fb}\n\n[AgentLang | Local Fallback Cache]")
-                            except Exception:
-                                send_telegram("Ada gangguan koneksi sesaat Bro, coba kirim ulang ya!")
+                            send_telegram(f"🕒 {datetime.datetime.now(WIB).strftime('%d %b %Y %H:%M WIB')}\nAda gangguan koneksi sesaat Bro, coba kirim ulang ya!")
                     threading.Thread(target=reply_chat, daemon=True).start()
 
         except Exception as e:
@@ -2294,7 +2357,7 @@ def drain_telegram_updates_briefly(duration_sec: int = 25):
                     if m_txt and not m_txt.startswith("/") and (not TELEGRAM_CHAT_ID or m_cid == TELEGRAM_CHAT_ID):
                         try:
                             enriched_q = build_enriched_chat_query(m_txt)
-                            _PING_WORDS = {'bro', 'bang', 'min', 'bot', 'tes', 'test', 'ping', 'halo', 'hi', 'p'}
+                            _PING_WORDS = {'__disabled_ping__'}
                             _q_chk = str(locals().get('q') or locals().get('m_txt') or locals().get('text') or '').strip().lower()
                             if _q_chk in _PING_WORDS:
                                 send_telegram('🤖 AgentLang aktif & online. Kirim perintah (/report, /hub xau, /hub btc, /etf, /cot, /audit), kirim foto chart, atau ajukan pertanyaan riset/kode.')
