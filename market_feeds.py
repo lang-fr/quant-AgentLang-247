@@ -630,3 +630,79 @@ class InstitutionalMarketFeeds:
             )
         ))
         return results
+
+
+# --- AUTO GMT/UTC TO WIB NORMALIZER ---
+def _convert_gmt_text_to_wib(raw_val: str) -> str:
+    import re as _re
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    from email.utils import parsedate_to_datetime as _parse_rfc
+
+    if not raw_val or not isinstance(raw_val, str):
+        return raw_val
+    wib_tz = _tz(_td(hours=7))
+
+    # 1. Coba parse langsung jika seluruh string adalah timestamp RFC-2822 / ISO
+    s = raw_val.strip()
+    try:
+        dt_obj = _parse_rfc(s)
+        if dt_obj is not None:
+            if dt_obj.tzinfo is None:
+                dt_obj = dt_obj.replace(tzinfo=_tz.utc)
+            return dt_obj.astimezone(wib_tz).strftime("%d %b %Y %H:%M:%S WIB")
+    except Exception:
+        pass
+
+    try:
+        iso_s = s.replace("Z", "+00:00")
+        if "T" in iso_s and len(iso_s) >= 16:
+            dt_obj = _dt.fromisoformat(iso_s)
+            if dt_obj.tzinfo is None:
+                dt_obj = dt_obj.replace(tzinfo=_tz.utc)
+            return dt_obj.astimezone(wib_tz).strftime("%d %b %Y %H:%M:%S WIB")
+    except Exception:
+        pass
+
+    # 2. Ganti pola timestamp GMT/UTC di dalam teks panjang
+    rfc_pat = _re.compile(
+        r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}(?::\d{2})?\s+(?:GMT|UTC|[+-]\d{4})"
+    )
+
+    def _repl(m):
+        try:
+            d = _parse_rfc(m.group(0))
+            if d is not None:
+                if d.tzinfo is None:
+                    d = d.replace(tzinfo=_tz.utc)
+                return d.astimezone(wib_tz).strftime("%d %b %Y %H:%M:%S WIB")
+        except Exception:
+            pass
+        return m.group(0)
+
+    return rfc_pat.sub(_repl, raw_val)
+
+
+if "InstitutionalMarketFeeds" in globals() and hasattr(InstitutionalMarketFeeds, "fetch_realtime_breaking_news"):
+    _orig_fetch_news = InstitutionalMarketFeeds.fetch_realtime_breaking_news
+
+    def _wrapped_fetch_realtime_breaking_news(self, *args, **kwargs):
+        items = _orig_fetch_news(self, *args, **kwargs)
+        if not isinstance(items, list):
+            return items
+        normalized = []
+        for it in items:
+            if isinstance(it, dict):
+                cp = dict(it)
+                for k in ("published", "pubDate", "date", "time", "timestamp"):
+                    if k in cp and isinstance(cp[k], str):
+                        cp[k] = _convert_gmt_text_to_wib(cp[k])
+                if "title" in cp and isinstance(cp["title"], str):
+                    cp["title"] = _convert_gmt_text_to_wib(cp["title"])
+                normalized.append(cp)
+            elif isinstance(it, str):
+                normalized.append(_convert_gmt_text_to_wib(it))
+            else:
+                normalized.append(it)
+        return normalized
+
+    InstitutionalMarketFeeds.fetch_realtime_breaking_news = _wrapped_fetch_realtime_breaking_news
