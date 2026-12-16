@@ -2140,11 +2140,12 @@ def _load_ff_cached_events() -> list:
 
 
 def _fetch_passed_events_web_actuals(passed_rows: list, now_wib) -> str:
-    """Ambil kawat rilis real-time (Financial Juice, ForexLive/InvestingLive, Google News negara) untuk event yang sudah lewat."""
+    """Ambil kawat rilis real-time & kueri paralel untuk SELURUH event yang jamnya sudah lewat agar Actual terisi lengkap."""
     import json as _j
     import os as _o
     import re as _re
     import time as _t
+    import urllib.parse as _up
     import xml.etree.ElementTree as _ET
     import requests as _rq
     from concurrent.futures import ThreadPoolExecutor
@@ -2170,57 +2171,66 @@ def _fetch_passed_events_web_actuals(passed_rows: list, now_wib) -> str:
     snippets = []
     seen_titles = set()
 
-    def _pull_rss(rss_url: str, tag: str, limit: int = 18):
+    def _pull_rss(rss_url: str, tag: str, limit: int = 35):
         out_r = []
         try:
-            r = _rq.get(rss_url, headers=ua, timeout=6)
+            r = _rq.get(rss_url, headers=ua, timeout=7)
             if r.status_code == 200 and "<item>" in r.text:
                 root_el = _ET.fromstring(r.text)
                 for it in root_el.findall(".//item")[:limit]:
                     t = (it.findtext("title") or "").strip()
                     d = _re.sub(r"<[^>]+>", " ", it.findtext("description") or "")
-                    d = " ".join(d.split())[:160]
+                    d = " ".join(d.split())[:180]
                     if t:
                         out_r.append((tag, t, d))
         except Exception:
             pass
         return out_r
 
-    # Buat query Google News RSS berbasis nama negara (UK, Eurozone, Japan, Australia, dll) + Russia
+    def _gn_search(q_str: str):
+        q_enc = _up.quote(q_str)
+        url = f"https://news.google.com/rss/search?q={q_enc}&hl=en-US&gl=US&ceid=US:en"
+        return _pull_rss(url, "Web", limit=3)
+
+    # Kelompokkan pencarian per mata uang + topik agar 100% event yang lewat tercakup tanpa kena limit kueri
     month_yr = now_wib.strftime("%B %Y")
-    queries = [
-        f"Russia central bank OR inflation OR economy {month_yr}",
-    ]
-    seen_q = set(queries)
+    day_str = now_wib.strftime("%B %d %Y")
+    grouped_titles = {}
     for rank, _, _, ccy, _, title, _, fct, prv in sorted(passed_rows, key=lambda x: (x[0], x[1])):
         country_lbl = ccy_name.get(ccy, ccy)
-        clean_t = _re.sub(r"\b(m/m|y/y|q/q|flash|final|prelim)\b", "", title, flags=_re.IGNORECASE)
-        clean_t = " ".join(clean_t.split()[:4])
         if ccy == "EUR" and "german" in title.lower():
             country_lbl = "Germany"
         elif ccy == "EUR" and "french" in title.lower():
             country_lbl = "France"
         elif ccy == "EUR" and "italian" in title.lower():
             country_lbl = "Italy"
-        q_str = f"{country_lbl} {clean_t} {month_yr}".strip()
-        if q_str not in seen_q:
-            seen_q.add(q_str)
-            queries.append(q_str)
-        if len(queries) >= 9:
-            break
+        clean_t = _re.sub(r"\b(m/m|y/y|q/q|flash|final|prelim)\b", "", title, flags=_re.IGNORECASE)
+        clean_t = " ".join(clean_t.split()[:3]).strip()
+        grouped_titles.setdefault(country_lbl, []).append(clean_t)
 
-    wie = globals().get("web_intel_engine")
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        f_fj = ex.submit(_pull_rss, "https://www.financialjuice.com/feed.ashx?xy=rss", "FJ", 25)
-        f_fl = ex.submit(_pull_rss, "https://www.forexlive.com/feed/news", "ForexLive", 20)
-        f_il = ex.submit(_pull_rss, "https://investinglive.com/feed/news", "InvestingLive", 20)
-        f_gn = []
-        if wie is not None and hasattr(wie, "search_live_internet"):
-            f_gn = [ex.submit(wie.search_live_internet, q_item, 3) for q_item in queries]
+    queries = [
+        f"Russia central bank OR inflation OR economy {month_yr}",
+        f"economic data releases actual forecast {day_str}",
+    ]
+    for country_lbl, t_list in grouped_titles.items():
+        uniq_t = list(dict.fromkeys([t for t in t_list if t]))
+        # Gabung 2-3 indikator per kueri negara agar semua event pagi-sore ikut terambil
+        for idx in range(0, len(uniq_t), 2):
+            chunk = " OR ".join(f'"{x}"' for x in uniq_t[idx:idx+2])
+            queries.append(f"{country_lbl} ({chunk}) {month_yr}")
 
-        for fut in (f_fj, f_fl, f_il):
+    queries = list(dict.fromkeys(queries))[:18]
+
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        f_fj = ex.submit(_pull_rss, "https://www.financialjuice.com/feed.ashx?xy=rss", "FJ", 40)
+        f_fl = ex.submit(_pull_rss, "https://www.forexlive.com/feed/news", "ForexLive", 35)
+        f_il = ex.submit(_pull_rss, "https://investinglive.com/feed/news", "InvestingLive", 35)
+        f_te = ex.submit(_pull_rss, "https://tradingeconomics.com/rss/news.aspx", "TE", 35)
+        f_gn = [ex.submit(_gn_search, q_item) for q_item in queries]
+
+        for fut in (f_fj, f_fl, f_il, f_te):
             try:
-                for tag, t, d in fut.result(timeout=6):
+                for tag, t, d in fut.result(timeout=7):
                     if t not in seen_titles:
                         seen_titles.add(t)
                         snippets.append(f"- [{tag}] {t} {('— ' + d) if d else ''}")
@@ -2229,23 +2239,21 @@ def _fetch_passed_events_web_actuals(passed_rows: list, now_wib) -> str:
 
         for fut in f_gn:
             try:
-                for h in (fut.result(timeout=6) or [])[:3]:
-                    if isinstance(h, dict):
-                        ht = str(h.get("title") or "").strip()
-                        hs = str(h.get("snippet") or h.get("summary") or "").strip()
-                        if ht and ht not in seen_titles:
-                            seen_titles.add(ht)
-                            snippets.append(f"- [Web] {ht}: {hs[:160]}")
+                for tag, ht, hs in fut.result(timeout=7):
+                    if ht and ht not in seen_titles:
+                        seen_titles.add(ht)
+                        snippets.append(f"- [{tag}] {ht}: {hs}")
             except Exception:
                 pass
 
-    res_txt = "\n".join(snippets[:28])
+    res_txt = "\n".join(snippets[:55])
     if res_txt:
         try:
             open(cp, "w", encoding="utf-8").write(_j.dumps({"key": bucket_key, "ts": now_t, "text": res_txt}))
         except Exception:
             pass
     return res_txt
+
 
 
 def _fetch_precision_calendar_13() -> str:
@@ -2768,7 +2776,7 @@ def telegram_polling_loop():
                                 _cal_prompt = (
                                     f"PERTANYAAN USER: {q}\n\n"
                                     "INSTRUKSI WAJIB:\n"
-                                    "1. Perhatikan `WAKTU SEKARANG` di data. Tampilkan daftar jadwal & hasil rilis kalender ekonomi hari ini (Bintang 1 ⭐, Bintang 2 ⭐⭐, dan Bintang 3 ⭐⭐⭐) lengkap dengan jam WIB, mata uang, nama event, Actual, Forecast, dan Previous.\n""   - Untuk event yang jam WIB-nya SUDAH LEWAT (`<= WAKTU SEKARANG`), ekstrak angka Actual-nya dari `[DATA_KALENDER_SUDAH_RILIS_LANGSUNG]` atau `[KAWAT_RILIS_LIVE_&_BERITA]`. Jika belum terindeks, tulis `Belum terindeks web (Sudah lewat)`, JANGAN ditulis sebagai jadwal mendatang!\n""   - Untuk event yang jam WIB-nya BELUM TIBA (`> WAKTU SEKARANG`), tulis `Belum rilis (Jadwal mendatang)`.\n"
+                                    "1. Perhatikan `WAKTU SEKARANG` di data. Tampilkan daftar jadwal & hasil rilis kalender ekonomi hari ini (Bintang 1 ⭐, Bintang 2 ⭐⭐, dan Bintang 3 ⭐⭐⭐) lengkap dengan jam WIB, mata uang, nama event, Actual, Forecast, dan Previous.\n""   - Untuk SEMUA event (baik Bintang 1 ⭐, 2 ⭐⭐, maupun 3 ⭐⭐⭐) yang jam WIB-nya SUDAH LEWAT (`<= WAKTU SEKARANG`), WAJIB cari dan tuliskan angka/hasil Actual-nya dari `[DATA_KALENDER_SUDAH_RILIS_LANGSUNG]` atau `[KAWAT_RILIS_LIVE_&_BERITA]` (termasuk hasil pidato seperti `Netral / Hawkish / Dovish`). Hanya jika benar-benar tidak ada di seluruh sumber barulah tulis `Belum terindeks web (Sudah lewat)`.\n""   - Untuk event yang jam WIB-nya BELUM TIBA (`> WAKTU SEKARANG`), tulis `Belum rilis (Jadwal mendatang)`.\n"
                                     "2. Di bagian PALING AKHIR jawaban, rangkum gabungan SEMUA event kalender Bintang 1, 2, dan 3 yang angka Actual-nya SUDAH RILIS (beri bobot lebih besar pada Bintang 3 & 2, gunakan Bintang 1 sebagai konfirmasi tambahan), lalu simpulkan arah condongnya dengan format persis:\n"
                                     "📊 KESIMPULAN ARAH DARI KALENDER YANG SUDAH RILIS:\n"
                                     "• Rangkuman Hasil: (1-2 kalimat inti gabungan semua data Actual yang sudah keluar)\n"
