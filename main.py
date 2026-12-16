@@ -1842,33 +1842,168 @@ def _get_live_broker_prices_header() -> str:
     return "[HARGA_LIVE_REALTIME] (WAJIB pakai angka presisi broker/exchange ini, DILARANG ambil harga dari artikel berita):\n" + "\n".join(lines)
 
 
-def _load_ff_cached_events():
-    import json as _j, os as _o, time as _t, requests as _rq
+def _parse_ff_xml_events(xml_text: str) -> list:
+    import datetime as _dt
+    import xml.etree.ElementTree as _ET
+    out = []
+    try:
+        root_el = _ET.fromstring(xml_text)
+        for ev in root_el.findall(".//event"):
+            title = (ev.findtext("title") or "").strip()
+            country = (ev.findtext("country") or "").upper().strip()
+            impact = (ev.findtext("impact") or "").strip()
+            date_s = (ev.findtext("date") or "").strip()
+            time_s = (ev.findtext("time") or "").strip()
+            forecast = (ev.findtext("forecast") or "").strip()
+            previous = (ev.findtext("previous") or "").strip()
+            actual = (ev.findtext("actual") or "").strip()
+            if not title or not country or not date_s:
+                continue
+            iso_dt = date_s
+            try:
+                if time_s and any(c.isdigit() for c in time_s):
+                    dt_naive = _dt.datetime.strptime(f"{date_s} {time_s.lower()}", "%m-%d-%Y %I:%M%p")
+                else:
+                    dt_naive = _dt.datetime.strptime(date_s, "%m-%d-%Y")
+                iso_dt = dt_naive.replace(tzinfo=_dt.timezone.utc).isoformat()
+            except Exception:
+                try:
+                    dt_naive = _dt.datetime.strptime(date_s, "%m-%d-%Y")
+                    iso_dt = dt_naive.strftime("%Y-%m-%dT00:00:00+00:00")
+                except Exception:
+                    pass
+            out.append({
+                "title": title,
+                "country": country,
+                "date": iso_dt,
+                "impact": impact,
+                "forecast": forecast,
+                "previous": previous,
+                "actual": actual,
+            })
+    except Exception:
+        pass
+    return out
+
+
+def _parse_myfxbook_xml_events(xml_text: str) -> list:
+    import datetime as _dt
+    import xml.etree.ElementTree as _ET
+    out = []
+    try:
+        root_el = _ET.fromstring(xml_text)
+        for ev in root_el.findall(".//event"):
+            title = (ev.findtext("title") or "").strip()
+            country = (ev.findtext("country") or "").upper().strip()
+            imp_raw = (ev.findtext("impact") or "").strip().lower()
+            date_s = (ev.findtext("date") or "").strip()
+            forecast = (ev.findtext("forecast") or "").strip()
+            previous = (ev.findtext("previous") or "").strip()
+            actual = (ev.findtext("actual") or "").strip()
+            if not title or not country or not date_s:
+                continue
+            imp_map = {"high": "High", "medium": "Medium", "low": "Low"}
+            impact = imp_map.get(imp_raw, imp_raw.capitalize())
+            iso_dt = date_s
+            for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%m/%d/%Y %H:%M"):
+                try:
+                    dt_u = _dt.datetime.strptime(date_s, fmt).replace(tzinfo=_dt.timezone.utc)
+                    iso_dt = dt_u.isoformat()
+                    break
+                except Exception:
+                    pass
+            out.append({
+                "title": title,
+                "country": country,
+                "date": iso_dt,
+                "impact": impact,
+                "forecast": forecast,
+                "previous": previous,
+                "actual": actual,
+            })
+    except Exception:
+        pass
+    return out
+
+
+def _load_ff_cached_events() -> list:
+    import datetime as _dt
+    import json as _j
+    import os as _o
+    import time as _t
+    import requests as _rq
+
     cp = "/tmp/ff_calendar_thisweek_cache.json"
     now_t = _t.time()
     if _o.path.exists(cp):
         try:
             d = _j.loads(open(cp, "r", encoding="utf-8").read())
-            if isinstance(d.get("events"), list) and d["events"] and (now_t - float(d.get("ts", 0))) < 600:
+            if isinstance(d.get("events"), list) and d["events"] and (now_t - float(d.get("ts", 0))) < 900:
                 return d["events"]
         except Exception:
             pass
-    try:
-        resp = _rq.get(
-            "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-            timeout=8,
-        )
-        if resp.status_code == 200:
-            evs = resp.json()
-            if isinstance(evs, list) and evs:
-                try:
-                    open(cp, "w", encoding="utf-8").write(_j.dumps({"ts": now_t, "events": evs}))
-                except Exception:
-                    pass
-                return evs
-    except Exception:
-        pass
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json,application/xml,text/xml,*/*;q=0.8",
+        "Referer": "https://www.forexfactory.com/calendar",
+    }
+
+    events = []
+    # Lapis 1: ForexFactory JSON (CDN mirror + utama)
+    for url in (
+        "https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.json",
+        "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+    ):
+        try:
+            resp = _rq.get(url, headers=headers, timeout=8)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list) and data:
+                    events = data
+                    break
+        except Exception:
+            pass
+
+    # Lapis 2: ForexFactory XML (CDN mirror + utama)
+    if not events:
+        for url in (
+            "https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.xml",
+            "https://nfs.faireconomy.media/ff_calendar_thisweek.xml",
+        ):
+            try:
+                resp = _rq.get(url, headers=headers, timeout=8)
+                if resp.status_code == 200 and "<event>" in resp.text:
+                    parsed = _parse_ff_xml_events(resp.text)
+                    if parsed:
+                        events = parsed
+                        break
+            except Exception:
+                pass
+
+    # Lapis 3: Myfxbook XML Calendar (Bintang 1, 2, 3 untuk 13 negara)
+    if not events:
+        try:
+            now_u = _dt.datetime.now(_dt.timezone.utc)
+            st = (now_u - _dt.timedelta(days=1)).strftime("%Y-%m-%d 00:00")
+            en = (now_u + _dt.timedelta(days=2)).strftime("%Y-%m-%d 23:59")
+            mfb_url = (
+                f"https://www.myfxbook.com/calendar_statement.xml?start={st}&end={en}"
+                "&filter=1-2-3_USD-CNY-EUR-GBP-JPY-CAD-AUD-NZD-CHF-SGD-HKD-SEK-NOK&calPeriod=10"
+            )
+            resp = _rq.get(mfb_url, headers=headers, timeout=10)
+            if resp.status_code == 200 and "<event>" in resp.text:
+                events = _parse_myfxbook_xml_events(resp.text)
+        except Exception:
+            pass
+
+    if events:
+        try:
+            open(cp, "w", encoding="utf-8").write(_j.dumps({"ts": now_t, "events": events}))
+        except Exception:
+            pass
+        return events
+
     if _o.path.exists(cp):
         try:
             d = _j.loads(open(cp, "r", encoding="utf-8").read())
@@ -1880,62 +2015,50 @@ def _load_ff_cached_events():
 
 
 def _fetch_precision_calendar_13() -> str:
-    """Scraper & merger kalender ekonomi 13 negara (3 lapis: FF JSON + Hub + Macro Web Search)."""
+    """Scraper & merger kalender ekonomi 13 negara (Bintang 1-3) lengkap dengan Actual, Forecast, dan Previous."""
     import datetime as _dt
     import pytz as _pytz
-    import requests as _req
 
     wib = _pytz.timezone("Asia/Jakarta")
     now_wib = _dt.datetime.now(wib)
     today_ymd = now_wib.strftime("%Y-%m-%d")
     tomorrow_ymd = (now_wib + _dt.timedelta(days=1)).strftime("%Y-%m-%d")
-    today_en = now_wib.strftime("%B %d %Y")
     ccy_set = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
 
     items = []
     seen = set()
-    browser_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json,text/plain,*/*",
-    }
 
-    # Lapis 1: ForexFactory Weekly JSON dengan header browser
-    try:
-        r = _req.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers=browser_headers, timeout=8)
-        if r.status_code == 200:
-            for ev in r.json():
-                ccy = str(ev.get("country", "")).upper().strip()
-                imp = str(ev.get("impact", "")).strip()
-                title = str(ev.get("title", "")).strip()
-                raw_d = str(ev.get("date", "")).strip()
-                if ccy not in ccy_set or imp not in ("High", "Medium", "Low") or not title or not raw_d:
-                    continue
-                try:
-                    dt_w = _dt.datetime.fromisoformat(raw_d).astimezone(wib)
-                    ymd = dt_w.strftime("%Y-%m-%d")
-                    hm = dt_w.strftime("%d %b %H:%M WIB")
-                except Exception:
-                    ymd = raw_d[:10]
-                    hm = raw_d
-                if ymd in (today_ymd, tomorrow_ymd):
-                    key = f"{ymd}_{ccy}_{title.lower()}"
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    act = str(ev.get("actual") or "").strip() or "Belum rilis"
-                    fct = str(ev.get("forecast") or "").strip() or "-"
-                    prv = str(ev.get("previous") or "").strip() or "-"
-                    stars = "⭐⭐⭐" if imp == "High" else ("⭐⭐" if imp == "Medium" else "⭐")
-                    items.append(((0 if imp == "High" else (1 if imp == "Medium" else 2)), ymd, hm, ccy, stars, title, act, fct, prv))
-    except Exception:
-        pass
+    for ev in _load_ff_cached_events():
+        ccy = str(ev.get("country", "")).upper().strip()
+        imp = str(ev.get("impact", "")).strip()
+        title = str(ev.get("title", "")).strip()
+        raw_d = str(ev.get("date", "")).strip()
+        if ccy not in ccy_set or imp not in ("High", "Medium", "Low") or not title or not raw_d:
+            continue
+        try:
+            dt_w = _dt.datetime.fromisoformat(raw_d).astimezone(wib)
+            ymd = dt_w.strftime("%Y-%m-%d")
+            hm = dt_w.strftime("%d %b %H:%M WIB")
+        except Exception:
+            ymd = raw_d[:10]
+            hm = raw_d
+        if ymd in (today_ymd, tomorrow_ymd):
+            key = f"{ymd}_{ccy}_{title.lower()}"
+            if key in seen:
+                continue
+            seen.add(key)
+            act = str(ev.get("actual") or "").strip() or "Belum rilis"
+            fct = str(ev.get("forecast") or "").strip() or "-"
+            prv = str(ev.get("previous") or "").strip() or "-"
+            stars = "⭐⭐⭐" if imp == "High" else ("⭐⭐" if imp == "Medium" else "⭐")
+            rank = 0 if imp == "High" else (1 if imp == "Medium" else 2)
+            items.append((rank, ymd, hm, ccy, stars, title, act, fct, prv))
 
-    # Lapis 2: MacroCalendarLiquidityHub internal
     try:
         uh = globals().get("unified_hub")
         cal_hub = getattr(uh, "calendar_hub", None) if uh is not None else None
         if cal_hub is not None and hasattr(cal_hub, "get_economic_calendar_today"):
-            for ev in cal_hub.get_economic_calendar_today(limit=20) or []:
+            for ev in cal_hub.get_economic_calendar_today(limit=30) or []:
                 ccy = str(ev.get("currency", "")).upper().strip()
                 imp = str(ev.get("impact", "")).strip()
                 title = str(ev.get("event", "")).strip()
@@ -1952,44 +2075,46 @@ def _fetch_precision_calendar_13() -> str:
                 fct = str(ev.get("forecast") or "-").strip() or "-"
                 prv = str(ev.get("previous") or "-").strip() or "-"
                 stars = "⭐⭐⭐" if imp == "High" else ("⭐⭐" if imp == "Medium" else "⭐")
-                items.append(((0 if imp == "High" else (1 if imp == "Medium" else 2)), tw[:10], tw, ccy, stars, title, act, fct, prv))
+                rank = 0 if imp == "High" else (1 if imp == "Medium" else 2)
+                items.append((rank, tw[:10], tw, ccy, stars, title, act, fct, prv))
     except Exception:
         pass
 
-    if items:
-        items.sort(key=lambda x: (x[0], x[1], x[2]))
-        out = []
-        for _, _, hm, ccy, stars, title, act, fct, prv in items[:28]:
-            out.append(f"- [{hm}] {ccy} {stars} | {title} | Actual: {act} | Forecast: {fct} | Previous: {prv}")
-        return "[KALENDER_PRESISI_13_CCY] atau [KALENDER_MAKRO_LIVE]:\n" + "\n".join(out)
+    if not items:
+        # Lapis 4: Live Web Search jika semua feed XML/JSON sedang diblokir
+        web_lines = []
+        try:
+            wie = globals().get("web_intel_engine")
+            q_cal = f"economic calendar {now_wib.strftime('%B %d %Y')} actual forecast previous"
+            if wie is not None and hasattr(wie, "search_live_internet"):
+                for h in (wie.search_live_internet(q_cal, max_items=6) or [])[:6]:
+                    if isinstance(h, dict):
+                        web_lines.append(f"- {h.get('title','')}: {h.get('snippet') or h.get('summary') or ''}")
+                    else:
+                        web_lines.append(f"- {str(h)[:240]}")
+        except Exception:
+            pass
+        if web_lines:
+            return "[KALENDER_PRESISI_13_CCY - LIVE WEB INTEL]:\n" + "\n".join(web_lines)
+        return "[KALENDER_PRESISI_13_CCY]: Feed jadwal kosong saat ini."
 
-    # Lapis 3: Fallback otomatis dari Macro Context + Search Makro Bahasa Inggris
-    macro_lines = []
-    try:
-        wie = globals().get("web_intel_engine")
-        if wie is not None and hasattr(wie, "get_macro_and_calendar_context"):
-            mc = wie.get_macro_and_calendar_context() or {}
-            mc_s = str(mc)[:900]
-            if mc_s and mc_s != "{}":
-                macro_lines.append(f"- [Macro Context]: {mc_s}")
-        if wie is not None and hasattr(wie, "search_live_internet"):
-            cal_hits = wie.search_live_internet(
-                f"economic calendar high impact {today_en} CPI FOMC rate decision forecast previous actual",
-                max_items=6,
-            ) or []
-            for h in cal_hits[:6]:
-                if isinstance(h, dict):
-                    t = str(h.get("title") or "")[:130]
-                    sn = str(h.get("snippet") or h.get("summary") or "")[:180]
-                    macro_lines.append(f"- {t}: {sn}")
-                else:
-                    macro_lines.append(f"- {str(h)[:200]}")
-    except Exception:
-        pass
+    items.sort(key=lambda x: (x[1], x[0], x[2]))
+    out = []
+    for _, _, hm, ccy, stars, title, act, fct, prv in items[:32]:
+        out.append(f"- [{hm}] {ccy} {stars} | {title} | Actual: {act} | Forecast: {fct} | Previous: {prv}")
 
-    if macro_lines:
-        return "[KALENDER_MAKRO_LIVE] (Ekstrak event ⭐⭐⭐, jam WIB, Actual, Forecast, dan Previous dari data rilis ini):\n" + "\n".join(macro_lines)
-    return "[KALENDER_MAKRO_LIVE]: Gunakan hasil [LIVE_WEB_SEARCH] dan [BREAKING_NEWS_FEEDS] untuk merangkum rilis makro hari ini."
+    released_items = [
+        f"{ccy} {stars} {title} (Act: {act} vs Fct: {fct}, Prev: {prv})"
+        for _, _, _, ccy, stars, title, act, fct, prv in items
+        if act not in ("", "-", "Belum rilis")
+    ]
+    if released_items:
+        out.append("\n[DATA_KALENDER_SUDAH_RILIS] (Gabungan Bintang 1-3): " + " ; ".join(released_items))
+    else:
+        out.append("\n[DATA_KALENDER_SUDAH_RILIS]: Belum ada angka aktual yang rilis (semua masih menunggu jadwal).")
+
+    return "[KALENDER_PRESISI_13_CCY]:\n" + "\n".join(out)
+
 
 
 def _build_compact_omni_context(user_q: str) -> str:
