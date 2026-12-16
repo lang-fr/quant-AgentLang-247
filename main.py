@@ -1926,6 +1926,13 @@ def _parse_myfxbook_xml_events(xml_text: str) -> list:
     return out
 
 
+def _norm_cal_tokens(title: str) -> set:
+    import re as _re
+    stop = {"m/m", "y/y", "q/q", "mom", "yoy", "qoq", "index", "rate", "flash", "final", "prelim"}
+    toks = set(_re.findall(r"[a-z0-9]+", str(title or "").lower()))
+    return {t for t in toks if len(t) > 1 and t not in stop}
+
+
 def _load_ff_cached_events() -> list:
     import datetime as _dt
     import json as _j
@@ -1938,7 +1945,7 @@ def _load_ff_cached_events() -> list:
     if _o.path.exists(cp):
         try:
             d = _j.loads(open(cp, "r", encoding="utf-8").read())
-            if isinstance(d.get("events"), list) and d["events"] and (now_t - float(d.get("ts", 0))) < 900:
+            if isinstance(d.get("events"), list) and d["events"] and (now_t - float(d.get("ts", 0))) < 300:
                 return d["events"]
         except Exception:
             pass
@@ -1950,7 +1957,7 @@ def _load_ff_cached_events() -> list:
     }
 
     events = []
-    # Lapis 1: ForexFactory JSON (CDN mirror + utama)
+    # Lapis 1: ForexFactory JSON (jadwal + forecast + previous lengkap 13 negara)
     for url in (
         "https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.json",
         "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
@@ -1965,7 +1972,7 @@ def _load_ff_cached_events() -> list:
         except Exception:
             pass
 
-    # Lapis 2: ForexFactory XML (CDN mirror + utama)
+    # Lapis 2: ForexFactory XML
     if not events:
         for url in (
             "https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.xml",
@@ -1981,21 +1988,49 @@ def _load_ff_cached_events() -> list:
             except Exception:
                 pass
 
-    # Lapis 3: Myfxbook XML Calendar (Bintang 1, 2, 3 untuk 13 negara)
-    if not events:
-        try:
-            now_u = _dt.datetime.now(_dt.timezone.utc)
-            st = (now_u - _dt.timedelta(days=1)).strftime("%Y-%m-%d 00:00")
-            en = (now_u + _dt.timedelta(days=2)).strftime("%Y-%m-%d 23:59")
-            mfb_url = (
-                f"https://www.myfxbook.com/calendar_statement.xml?start={st}&end={en}"
-                "&filter=1-2-3_USD-CNY-EUR-GBP-JPY-CAD-AUD-NZD-CHF-SGD-HKD-SEK-NOK&calPeriod=10"
-            )
-            resp = _rq.get(mfb_url, headers=headers, timeout=10)
-            if resp.status_code == 200 and "<event>" in resp.text:
-                events = _parse_myfxbook_xml_events(resp.text)
-        except Exception:
-            pass
+    # Lapis 3: Myfxbook XML (selalu ditarik untuk menambal angka <actual> yang kosong di FF)
+    mfb_events = []
+    try:
+        now_u = _dt.datetime.now(_dt.timezone.utc)
+        st = (now_u - _dt.timedelta(days=1)).strftime("%Y-%m-%d 00:00")
+        en = (now_u + _dt.timedelta(days=2)).strftime("%Y-%m-%d 23:59")
+        mfb_url = (
+            f"https://www.myfxbook.com/calendar_statement.xml?start={st}&end={en}"
+            "&filter=1-2-3_USD-CNY-EUR-GBP-JPY-CAD-AUD-NZD-CHF-SGD-HKD-SEK-NOK&calPeriod=10"
+        )
+        resp = _rq.get(mfb_url, headers=headers, timeout=10)
+        if resp.status_code == 200 and "<event>" in resp.text:
+            mfb_events = _parse_myfxbook_xml_events(resp.text)
+    except Exception:
+        pass
+
+    if not events and mfb_events:
+        events = mfb_events
+    elif events and mfb_events:
+        for mev in mfb_events:
+            m_act = str(mev.get("actual") or "").strip()
+            if not m_act:
+                continue
+            m_ccy = str(mev.get("country") or "").upper().strip()
+            m_ymd = str(mev.get("date") or "")[:10]
+            m_toks = _norm_cal_tokens(mev.get("title", ""))
+            matched = False
+            for ev in events:
+                if str(ev.get("country") or "").upper().strip() != m_ccy:
+                    continue
+                if str(ev.get("date") or "")[:10] != m_ymd:
+                    continue
+                e_toks = _norm_cal_tokens(ev.get("title", ""))
+                if m_toks and e_toks and (len(m_toks & e_toks) >= 2 or m_toks <= e_toks or e_toks <= m_toks):
+                    ev["actual"] = m_act
+                    if not ev.get("forecast") and mev.get("forecast"):
+                        ev["forecast"] = mev["forecast"]
+                    if not ev.get("previous") and mev.get("previous"):
+                        ev["previous"] = mev["previous"]
+                    matched = True
+                    break
+            if not matched:
+                events.append(mev)
 
     if events:
         try:
@@ -2014,8 +2049,80 @@ def _load_ff_cached_events() -> list:
     return []
 
 
+def _fetch_passed_events_web_actuals(passed_rows: list, now_wib) -> str:
+    """Cari angka Actual via Google News RSS untuk event hari ini yang jamnya sudah lewat tapi belum terisi di feed."""
+    import json as _j
+    import os as _o
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not passed_rows:
+        return ""
+    wie = globals().get("web_intel_engine")
+    if wie is None or not hasattr(wie, "search_live_internet"):
+        return ""
+
+    cp = "/tmp/ff_passed_actuals_cache.json"
+    now_t = _t.time()
+    bucket_key = f"{now_wib.strftime('%Y-%m-%d_%H')}_{len(passed_rows)}"
+    if _o.path.exists(cp):
+        try:
+            cd = _j.loads(open(cp, "r", encoding="utf-8").read())
+            if cd.get("key") == bucket_key and (now_t - float(cd.get("ts", 0))) < 300 and cd.get("text"):
+                return cd["text"]
+        except Exception:
+            pass
+
+    date_str = now_wib.strftime("%B %d %Y")
+    # Prioritaskan High & Medium impact yang sudah lewat jamnya
+    prio = sorted(passed_rows, key=lambda x: (x[0], x[1]))
+    queries = []
+    seen_q = set()
+    for rank, _, _, ccy, _, title, _, fct, prv in prio:
+        if rank > 1 and len(queries) >= 3:
+            continue
+        short_t = " ".join(title.split()[:4])
+        q_str = f"{ccy} {short_t} actual {date_str}"
+        if q_str not in seen_q:
+            seen_q.add(q_str)
+            queries.append(q_str)
+        if len(queries) >= 4:
+            break
+
+    if not queries:
+        return ""
+
+    snippets = []
+    seen_titles = set()
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(wie.search_live_internet, q_item, 4) for q_item in queries]
+            for fut in futs:
+                try:
+                    hits = fut.result(timeout=5) or []
+                    for h in hits[:4]:
+                        if isinstance(h, dict):
+                            ht = str(h.get("title") or "").strip()
+                            hs = str(h.get("snippet") or h.get("summary") or "").strip()
+                            if ht and ht not in seen_titles:
+                                seen_titles.add(ht)
+                                snippets.append(f"- {ht}: {hs[:200]}")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    res_txt = "\n".join(snippets[:12])
+    if res_txt:
+        try:
+            open(cp, "w", encoding="utf-8").write(_j.dumps({"key": bucket_key, "ts": now_t, "text": res_txt}))
+        except Exception:
+            pass
+    return res_txt
+
+
 def _fetch_precision_calendar_13() -> str:
-    """Scraper & merger kalender ekonomi 13 negara (Bintang 1-3) lengkap dengan Actual, Forecast, dan Previous."""
+    """Scraper & merger kalender ekonomi 13 negara (Bintang 1-3) lengkap dengan Actual, Forecast, Previous, dan status waktu WIB."""
     import datetime as _dt
     import pytz as _pytz
 
@@ -2035,6 +2142,7 @@ def _fetch_precision_calendar_13() -> str:
         raw_d = str(ev.get("date", "")).strip()
         if ccy not in ccy_set or imp not in ("High", "Medium", "Low") or not title or not raw_d:
             continue
+        dt_w = None
         try:
             dt_w = _dt.datetime.fromisoformat(raw_d).astimezone(wib)
             ymd = dt_w.strftime("%Y-%m-%d")
@@ -2047,12 +2155,12 @@ def _fetch_precision_calendar_13() -> str:
             if key in seen:
                 continue
             seen.add(key)
-            act = str(ev.get("actual") or "").strip() or "Belum rilis"
+            act = str(ev.get("actual") or "").strip()
             fct = str(ev.get("forecast") or "").strip() or "-"
             prv = str(ev.get("previous") or "").strip() or "-"
             stars = "⭐⭐⭐" if imp == "High" else ("⭐⭐" if imp == "Medium" else "⭐")
             rank = 0 if imp == "High" else (1 if imp == "Medium" else 2)
-            items.append((rank, ymd, hm, ccy, stars, title, act, fct, prv))
+            items.append((rank, ymd, hm, ccy, stars, title, act, fct, prv, dt_w))
 
     try:
         uh = globals().get("unified_hub")
@@ -2069,19 +2177,18 @@ def _fetch_precision_calendar_13() -> str:
                 if key in seen:
                     continue
                 seen.add(key)
-                act = str(ev.get("actual") or "-").strip()
-                if act in ("", "-"):
-                    act = "Belum rilis"
+                act = str(ev.get("actual") or "").strip()
+                if act == "-":
+                    act = ""
                 fct = str(ev.get("forecast") or "-").strip() or "-"
                 prv = str(ev.get("previous") or "-").strip() or "-"
                 stars = "⭐⭐⭐" if imp == "High" else ("⭐⭐" if imp == "Medium" else "⭐")
                 rank = 0 if imp == "High" else (1 if imp == "Medium" else 2)
-                items.append((rank, tw[:10], tw, ccy, stars, title, act, fct, prv))
+                items.append((rank, tw[:10], tw, ccy, stars, title, act, fct, prv, None))
     except Exception:
         pass
 
     if not items:
-        # Lapis 4: Live Web Search jika semua feed XML/JSON sedang diblokir
         web_lines = []
         try:
             wie = globals().get("web_intel_engine")
@@ -2095,23 +2202,39 @@ def _fetch_precision_calendar_13() -> str:
         except Exception:
             pass
         if web_lines:
-            return "[KALENDER_PRESISI_13_CCY - LIVE WEB INTEL]:\n" + "\n".join(web_lines)
+            return f"[KALENDER_PRESISI_13_CCY - WAKTU SEKARANG: {now_wib.strftime('%Y-%m-%d %H:%M WIB')}]:\n" + "\n".join(web_lines)
         return "[KALENDER_PRESISI_13_CCY]: Feed jadwal kosong saat ini."
 
-    items.sort(key=lambda x: (x[1], x[0], x[2]))
-    out = []
-    for _, _, hm, ccy, stars, title, act, fct, prv in items[:32]:
-        out.append(f"- [{hm}] {ccy} {stars} | {title} | Actual: {act} | Forecast: {fct} | Previous: {prv}")
+    items.sort(key=lambda x: (x[1], x[2], x[0]))
 
-    released_items = [
-        f"{ccy} {stars} {title} (Act: {act} vs Fct: {fct}, Prev: {prv})"
-        for _, _, _, ccy, stars, title, act, fct, prv in items
-        if act not in ("", "-", "Belum rilis")
+    passed_missing = [
+        (rank, ymd, hm, ccy, stars, title, act, fct, prv)
+        for rank, ymd, hm, ccy, stars, title, act, fct, prv, dt_w in items
+        if ymd == today_ymd and not act and dt_w is not None and dt_w <= now_wib
     ]
-    if released_items:
-        out.append("\n[DATA_KALENDER_SUDAH_RILIS] (Gabungan Bintang 1-3): " + " ; ".join(released_items))
-    else:
-        out.append("\n[DATA_KALENDER_SUDAH_RILIS]: Belum ada angka aktual yang rilis (semua masih menunggu jadwal).")
+    web_actuals_txt = _fetch_passed_events_web_actuals(passed_missing, now_wib)
+
+    out = [f"WAKTU SEKARANG: {now_wib.strftime('%Y-%m-%d %H:%M WIB')}"]
+    upcoming_list = []
+    released_direct = []
+
+    for rank, ymd, hm, ccy, stars, title, act, fct, prv, dt_w in items[:34]:
+        if act:
+            act_disp = f"{act} (SUDAH RILIS)"
+            released_direct.append(f"{ccy} {stars} {title} (Act: {act} vs Fct: {fct}, Prev: {prv})")
+        elif dt_w is not None and dt_w <= now_wib:
+            act_disp = "Sudah lewat - cek angka rilis di [HASIL_RILIS_WEB_EVENT_LEWAT]"
+        else:
+            act_disp = "Belum rilis (Jadwal mendatang)"
+            upcoming_list.append(f"{hm} {ccy} {stars} {title}")
+        out.append(f"- [{hm}] {ccy} {stars} | {title} | Actual: {act_disp} | Forecast: {fct} | Previous: {prv}")
+
+    if released_direct:
+        out.append("\n[DATA_KALENDER_SUDAH_RILIS_LANGSUNG]: " + " ; ".join(released_direct))
+    if web_actuals_txt:
+        out.append("\n[HASIL_RILIS_WEB_EVENT_LEWAT] (Gunakan untuk mengisi Actual event yang jamnya sudah lewat hari ini):\n" + web_actuals_txt)
+    if upcoming_list:
+        out.append("\n[JADWAL_MENDATANG_TERDEKAT]: " + " | ".join(upcoming_list[:6]))
 
     return "[KALENDER_PRESISI_13_CCY]:\n" + "\n".join(out)
 
@@ -2531,7 +2654,7 @@ def telegram_polling_loop():
                                 _cal_prompt = (
                                     f"PERTANYAAN USER: {q}\n\n"
                                     "INSTRUKSI WAJIB:\n"
-                                    "1. Tampilkan daftar jadwal & hasil rilis kalender ekonomi dari data di bawah (mencakup Bintang 1 ⭐, Bintang 2 ⭐⭐, dan Bintang 3 ⭐⭐⭐) lengkap dengan jam WIB, mata uang, nama event, Actual, Forecast, dan Previous.\n"
+                                    "1. Perhatikan `WAKTU SEKARANG` di data. Tampilkan daftar jadwal & hasil rilis kalender ekonomi hari ini (Bintang 1 ⭐, Bintang 2 ⭐⭐, dan Bintang 3 ⭐⭐⭐) lengkap dengan jam WIB, mata uang, nama event, Actual, Forecast, dan Previous.\n""   - Untuk event yang jam WIB-nya SUDAH LEWAT (`<= WAKTU SEKARANG`), ekstrak angka Actual-nya dari `[DATA_KALENDER_SUDAH_RILIS_LANGSUNG]` atau `[HASIL_RILIS_WEB_EVENT_LEWAT]`. Jika belum terindeks, tulis `Belum terindeks web (Sudah lewat)`, JANGAN ditulis sebagai jadwal mendatang!\n""   - Untuk event yang jam WIB-nya BELUM TIBA (`> WAKTU SEKARANG`), tulis `Belum rilis (Jadwal mendatang)`.\n"
                                     "2. Di bagian PALING AKHIR jawaban, rangkum gabungan SEMUA event kalender Bintang 1, 2, dan 3 yang angka Actual-nya SUDAH RILIS (beri bobot lebih besar pada Bintang 3 & 2, gunakan Bintang 1 sebagai konfirmasi tambahan), lalu simpulkan arah condongnya dengan format persis:\n"
                                     "📊 KESIMPULAN ARAH DARI KALENDER YANG SUDAH RILIS:\n"
                                     "• Rangkuman Hasil: (1-2 kalimat inti gabungan semua data Actual yang sudah keluar)\n"
