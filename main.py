@@ -1699,7 +1699,7 @@ def _format_bintang3_calendar_13(limit: int = 15) -> str:
         _imp = str(ev.get("impact", "")).strip()
         _title = str(ev.get("title", "")).strip()
         _date_raw = str(ev.get("date", "")).strip()
-        if _imp not in ("High", "Medium") or _ccy not in CAL_13_CCY or not _title or not _date_raw:
+        if _imp not in ("High", "Medium", "Low") or _ccy not in CAL_13_CCY or not _title or not _date_raw:
             continue
         try:
             _dt_wib = _dt.datetime.fromisoformat(_date_raw).astimezone(_wib)
@@ -1871,7 +1871,7 @@ def _fetch_precision_calendar_13() -> str:
                 imp = str(ev.get("impact", "")).strip()
                 title = str(ev.get("title", "")).strip()
                 raw_d = str(ev.get("date", "")).strip()
-                if ccy not in ccy_set or imp not in ("High", "Medium") or not title or not raw_d:
+                if ccy not in ccy_set or imp not in ("High", "Medium", "Low") or not title or not raw_d:
                     continue
                 try:
                     dt_w = _dt.datetime.fromisoformat(raw_d).astimezone(wib)
@@ -1888,8 +1888,8 @@ def _fetch_precision_calendar_13() -> str:
                     act = str(ev.get("actual") or "").strip() or "Belum rilis"
                     fct = str(ev.get("forecast") or "").strip() or "-"
                     prv = str(ev.get("previous") or "").strip() or "-"
-                    stars = "⭐⭐⭐" if imp == "High" else "⭐⭐"
-                    items.append((imp == "High", ymd, hm, ccy, stars, title, act, fct, prv))
+                    stars = "⭐⭐⭐" if imp == "High" else ("⭐⭐" if imp == "Medium" else "⭐")
+                    items.append(((0 if imp == "High" else (1 if imp == "Medium" else 2)), ymd, hm, ccy, stars, title, act, fct, prv))
     except Exception:
         pass
 
@@ -1914,15 +1914,15 @@ def _fetch_precision_calendar_13() -> str:
                     act = "Belum rilis"
                 fct = str(ev.get("forecast") or "-").strip() or "-"
                 prv = str(ev.get("previous") or "-").strip() or "-"
-                stars = "⭐⭐⭐" if imp == "High" else "⭐⭐"
-                items.append((imp == "High", tw[:10], tw, ccy, stars, title, act, fct, prv))
+                stars = "⭐⭐⭐" if imp == "High" else ("⭐⭐" if imp == "Medium" else "⭐")
+                items.append(((0 if imp == "High" else (1 if imp == "Medium" else 2)), tw[:10], tw, ccy, stars, title, act, fct, prv))
     except Exception:
         pass
 
     if items:
-        items.sort(key=lambda x: (not x[0], x[1], x[2]))
+        items.sort(key=lambda x: (x[0], x[1], x[2]))
         out = []
-        for _, _, hm, ccy, stars, title, act, fct, prv in items[:14]:
+        for _, _, hm, ccy, stars, title, act, fct, prv in items[:28]:
             out.append(f"- [{hm}] {ccy} {stars} | {title} | Actual: {act} | Forecast: {fct} | Previous: {prv}")
         return "[KALENDER_PRESISI_13_CCY] atau [KALENDER_MAKRO_LIVE]:\n" + "\n".join(out)
 
@@ -2046,7 +2046,7 @@ def _get_live_wib_news_and_calendar_bundle() -> str:
             if r.status_code == 200 and r.json():
                 for ev in r.json():
                     imp = str(ev.get("impact", "")).strip()
-                    if imp not in ("High", "Medium"):
+                    if imp not in ("High", "Medium", "Low"):
                         continue
                     d_raw = str(ev.get("date", "")).strip()
                     if not d_raw:

@@ -150,7 +150,7 @@ class MacroCalendarLiquidityHub:
 
         return snapshot
 
-    def get_economic_calendar_today(self, limit: int = 12) -> List[Dict[str, Any]]:
+    def get_economic_calendar_today(self, limit: int = 25) -> List[Dict[str, Any]]:
         """Menarik jadwal kalender ekonomi hari ini beserta Actual, Forecast, dan Previous."""
         try:
             r = requests.get(self.FF_CALENDAR_URL, timeout=8)
@@ -162,7 +162,7 @@ class MacroCalendarLiquidityHub:
             events: List[Dict[str, Any]] = []
             for ev in r.json():
                 impact = str(ev.get("impact", ""))
-                if impact not in ("High", "Medium"):
+                if impact not in ("High", "Medium", "Low"):
                     continue
                 raw_date = str(ev.get("date", ""))
                 try:
