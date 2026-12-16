@@ -96,7 +96,7 @@ class OfficialNewsFilter:
     )
 
     MACRO_KEYWORDS = (
-        "fomc", "fed", "powell", "cpi", "pce", "nfp", "payroll", "unemployment",
+        "fomc", "fed", "warsh", "kevin warsh", "nvidia", "jensen huang", "cpi", "pce", "nfp", "payroll", "unemployment",
         "interest rate", "rate decision", "yield", "treasury", "dxy", "inflation",
         "gdp", "ecb", "boe", "boj", "snb", "gold", "xau", "bitcoin", "btc", "etf",
         "liquidity", "qt", "qe", "tariff", "sanction", "opec", "oil", "cot"

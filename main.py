@@ -2227,7 +2227,7 @@ def telegram_polling_loop():
                             now_wib_str = datetime.datetime.now(WIB).strftime("%d %b %Y %H:%M WIB")
                     
                             setup_kw = r"\b(setup|entry|analisa|analisis|sinyal|signal|xau|xauusd|gold|emas|btc|btcusdt|bitcoin|eth|sol|buy|sell|long|short|tp|sl|smc|ict|fvg|ote|orderflow|9tf|saldo|posisi|lot|risk|sweep|mss|choch|cek)\b"
-                            news_kw = r"\b(berita|news|kalender|calendar|calender|fomc|cpi|nfp|pce|fed|powell|trump|yield|dxy|suku bunga|inflasi|resesi|perang|tarif|makro|macro|jadwal|rilis|impact|bintang)\b"
+                            news_kw = r"\b(berita|news|kalender|calendar|calender|fomc|cpi|nfp|pce|fed|warsh|nvidia|jensen|trump|yield|dxy|suku bunga|inflasi|resesi|perang|tarif|makro|macro|jadwal|rilis|impact|bintang)\b"
                     
                             is_setup = bool(re.search(setup_kw, q_low))
                             is_news = (not is_setup) and bool(re.search(news_kw, q_low))
