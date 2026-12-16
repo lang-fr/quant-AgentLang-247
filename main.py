@@ -1652,7 +1652,7 @@ def process_callback_query(cb: dict):
 
 
 
-CAL_13_CCY = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
+CAL_13_CCY = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK", "RUB"}
 
 def _fetch_ff_calendar_cached() -> list:
     """Ambil kalender ekonomi mingguan dengan cache lokal 20 menit & fallback anti-429."""
@@ -1996,7 +1996,7 @@ def _load_ff_cached_events() -> list:
         en = (now_u + _dt.timedelta(days=2)).strftime("%Y-%m-%d 23:59")
         mfb_url = (
             f"https://www.myfxbook.com/calendar_statement.xml?start={st}&end={en}"
-            "&filter=1-2-3_USD-CNY-EUR-GBP-JPY-CAD-AUD-NZD-CHF-SGD-HKD-SEK-NOK&calPeriod=10"
+            "&filter=1-2-3_USD-CNY-EUR-GBP-JPY-CAD-AUD-NZD-CHF-SGD-HKD-SEK-NOK-RUB&calPeriod=10"
         )
         resp = _rq.get(mfb_url, headers=headers, timeout=10)
         if resp.status_code == 200 and "<event>" in resp.text:
@@ -2130,7 +2130,7 @@ def _fetch_precision_calendar_13() -> str:
     now_wib = _dt.datetime.now(wib)
     today_ymd = now_wib.strftime("%Y-%m-%d")
     tomorrow_ymd = (now_wib + _dt.timedelta(days=1)).strftime("%Y-%m-%d")
-    ccy_set = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
+    ccy_set = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK", "RUB"}
 
     items = []
     seen = set()
@@ -2670,7 +2670,7 @@ def telegram_polling_loop():
                                 )
                                 _cal_eng = getattr(ai_router, "analysis_engine", "AgentLang Macro")
                                 if not str(_cal_txt or "").strip():
-                                    _cal_txt = f"📅 DATA KALENDER EKONOMI (13 NEGARA | BINTANG 1-3):\n\n{_cal_data}"
+                                    _cal_txt = f"📅 DATA KALENDER EKONOMI (14 NEGARA | BINTANG 1-3):\n\n{_cal_data}"
                                     _cal_eng = "Direct Calendar Feed"
                                 if "CHAT_HISTORY" in globals():
                                     CHAT_HISTORY.append({"role": "User", "text": str(q)})

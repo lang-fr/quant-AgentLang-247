@@ -11,7 +11,7 @@ WIB = pytz.timezone("Asia/Jakarta")
 DB_PATH = "/root/quant-AgentLang-247/quant_agentlang_247.db"
 FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
-MAJOR_CCY = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
+MAJOR_CCY = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK", "RUB"}
 
 NOISE_WORDS = (
     "$amzn", "$aapl", "$tsla", "$msft", "$meta", "$googl", "$nflx", "$nvda",
