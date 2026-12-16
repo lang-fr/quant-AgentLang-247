@@ -278,17 +278,24 @@ def check_fed_balance_sheet_liquidity(ai_router, send_telegram):
     send_telegram(msg)
 
 
-def _fetch_extra_rss_headlines(limit: int = 12) -> list:
+def _fetch_extra_rss_headlines(limit: int = 45) -> list:
+    import html as _html
     extra_feeds = [
         ("FinancialJuice", "https://www.financialjuice.com/feed.ashx?xy=rss"),
         ("ForexLive", "https://www.forexlive.com/feed/news"),
         ("FedPress", "https://www.federalreserve.gov/feeds/press_all.xml"),
         ("CNBC_Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
         ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines"),
+        ("Bloomberg_Markets", "https://feeds.bloomberg.com/markets/news.rss"),
+        ("Bloomberg_Economics", "https://feeds.bloomberg.com/economics/news.rss"),
+        ("ECB_Press", "https://www.ecb.europa.eu/rss/pub.html"),
+        ("Bank_of_Japan", "https://www.boj.or.jp/en/rss/whatsnew.xml"),
+        ("FXStreet_Macro", "https://xml.fxstreet.com/news/forex-news/index.xml"),
+        ("Financial_Times", "https://www.ft.com/?format=rss"),
     ]
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
     }
     out = []
     for src_name, url in extra_feeds:
@@ -296,15 +303,20 @@ def _fetch_extra_rss_headlines(limit: int = 12) -> list:
             r = requests.get(url, headers=headers, timeout=8)
             if r.status_code != 200 or not r.text:
                 continue
-            titles = re.findall(r"<title><!\[CDATA\[(.*?)\]\]></title>|<title>(.*?)</title>", r.text, flags=re.DOTALL)
+            entries = re.findall(r"<(?:item|entry)\b[^>]*>(.*?)</(?:item|entry)>", r.text, flags=re.DOTALL | re.IGNORECASE)
             count = 0
-            for cdata_t, plain_t in titles:
-                t = (cdata_t or plain_t or "").strip()
-                if not t or len(t) < 18 or "financialjuice" in t.lower() or "forexlive" in t.lower() or "cnbc" in t.lower():
+            for block in entries:
+                m = re.search(r"<title\b[^>]*>(?:<!\[CDATA\[(.*?)\]\]>|(.*?))</title>", block, flags=re.DOTALL | re.IGNORECASE)
+                if not m:
                     continue
-                out.append({"source": src_name, "title": re.sub(r"\s+", " ", t)})
+                t = (m.group(1) or m.group(2) or "").strip()
+                t = _html.unescape(re.sub(r"<[^>]+>", "", t))
+                t = re.sub(r"\s+", " ", t).strip()
+                if not t or len(t) < 18:
+                    continue
+                out.append({"source": src_name, "title": t})
                 count += 1
-                if count >= 6:
+                if count >= 3:
                     break
         except Exception:
             continue
@@ -318,7 +330,7 @@ def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None)
             items.extend(feeds.fetch_realtime_breaking_news(limit=15) or [])
         except Exception as e:
             print(f"[SUPER_RADAR_FEEDS_ERR] {e}")
-    items.extend(_fetch_extra_rss_headlines(limit=15))
+    items.extend(_fetch_extra_rss_headlines(limit=45))
 
     hits, live_hits = [], []
     chosen_tag = "🚨 [HIGH-IMPACT MACRO & MARKET]"
