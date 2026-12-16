@@ -1842,6 +1842,43 @@ def _get_live_broker_prices_header() -> str:
     return "[HARGA_LIVE_REALTIME] (WAJIB pakai angka presisi broker/exchange ini, DILARANG ambil harga dari artikel berita):\n" + "\n".join(lines)
 
 
+def _load_ff_cached_events():
+    import json as _j, os as _o, time as _t, requests as _rq
+    cp = "/tmp/ff_calendar_thisweek_cache.json"
+    now_t = _t.time()
+    if _o.path.exists(cp):
+        try:
+            d = _j.loads(open(cp, "r", encoding="utf-8").read())
+            if isinstance(d.get("events"), list) and d["events"] and (now_t - float(d.get("ts", 0))) < 600:
+                return d["events"]
+        except Exception:
+            pass
+    try:
+        resp = _rq.get(
+            "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=8,
+        )
+        if resp.status_code == 200:
+            evs = resp.json()
+            if isinstance(evs, list) and evs:
+                try:
+                    open(cp, "w", encoding="utf-8").write(_j.dumps({"ts": now_t, "events": evs}))
+                except Exception:
+                    pass
+                return evs
+    except Exception:
+        pass
+    if _o.path.exists(cp):
+        try:
+            d = _j.loads(open(cp, "r", encoding="utf-8").read())
+            if isinstance(d.get("events"), list):
+                return d["events"]
+        except Exception:
+            pass
+    return []
+
+
 def _fetch_precision_calendar_13() -> str:
     """Scraper & merger kalender ekonomi 13 negara (3 lapis: FF JSON + Hub + Macro Web Search)."""
     import datetime as _dt
@@ -2355,6 +2392,43 @@ def telegram_polling_loop():
                 else:
                     def reply_chat(q=text):
                         try:
+                            _q_cal_low = str(q or "").lower().strip()
+                            _is_cal_only = bool(re.search(r"\b(kalender|calendar|calender|jadwal ekonomi)\b", _q_cal_low)) and not bool(
+                                re.search(r"\b(setup|entry|sinyal|signal|xau|xauusd|gold|emas|btc|btcusdt|bitcoin|eth|sol|buy|sell|long|short|tp|sl)\b", _q_cal_low)
+                            )
+                            if _is_cal_only:
+                                _cal_data = _fetch_precision_calendar_13()
+                                _cal_sys = (
+                                    "Kamu adalah analis makroekonomi & fundamental pasar global. "
+                                    "Jawab langsung ke inti dalam Bahasa Indonesia yang rapi dan berbasis data aktual. "
+                                    "DILARANG memakai format 4 bagian analisa teknikal SMC/ICT (Fakta Live, Konfluensi, Risiko, Keputusan WAIT/NO TRADE)."
+                                )
+                                _cal_prompt = (
+                                    f"PERTANYAAN USER: {q}\n\n"
+                                    "INSTRUKSI WAJIB:\n"
+                                    "1. Tampilkan daftar jadwal & hasil rilis kalender ekonomi dari data di bawah (mencakup Bintang 1 ⭐, Bintang 2 ⭐⭐, dan Bintang 3 ⭐⭐⭐) lengkap dengan jam WIB, mata uang, nama event, Actual, Forecast, dan Previous.\n"
+                                    "2. Di bagian PALING AKHIR jawaban, rangkum gabungan SEMUA event kalender Bintang 1, 2, dan 3 yang angka Actual-nya SUDAH RILIS (beri bobot lebih besar pada Bintang 3 & 2, gunakan Bintang 1 sebagai konfirmasi tambahan), lalu simpulkan arah condongnya dengan format persis:\n"
+                                    "📊 KESIMPULAN ARAH DARI KALENDER YANG SUDAH RILIS:\n"
+                                    "• Rangkuman Hasil: (1-2 kalimat inti gabungan semua data Actual yang sudah keluar)\n"
+                                    "• DXY - [BULLISH / BEARISH / NETRAL] (alasan singkat)\n"
+                                    "• XAUUSD - [BULLISH / BEARISH / NETRAL] (alasan singkat)\n"
+                                    "• BTCUSDT - [BULLISH / BEARISH / NETRAL] (alasan singkat)\n"
+                                    "(Jika belum ada satupun angka Actual yang rilis, tulis status MENUNGGU RILIS AKTUAL dan sebutkan jam rilis terdekat berikutnya).\n\n"
+                                    f"{_cal_data}"
+                                )
+                                _cal_txt = ai_router.generate(
+                                    prompt=_cal_prompt, system_instruction=_cal_sys,
+                                    prefer_deep_reasoning=False, role="analysis"
+                                )
+                                _cal_eng = getattr(ai_router, "analysis_engine", "AgentLang Macro")
+                                if not str(_cal_txt or "").strip():
+                                    _cal_txt = f"📅 DATA KALENDER EKONOMI (13 NEGARA | BINTANG 1-3):\n\n{_cal_data}"
+                                    _cal_eng = "Direct Calendar Feed"
+                                if "CHAT_HISTORY" in globals():
+                                    CHAT_HISTORY.append({"role": "User", "text": str(q)})
+                                    CHAT_HISTORY.append({"role": "AgentLang", "text": str(_cal_txt)[:1200]})
+                                send_telegram(f"{_cal_txt}\n\n[AgentLang | {_cal_eng}]")
+                                return
                             q_clean = str(q or "").strip()
                             if not q_clean:
                                 return
