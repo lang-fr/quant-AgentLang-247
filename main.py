@@ -678,6 +678,68 @@ def sanitize_and_enrich_setup_with_risk_engine(
 # =============================================================================
 # FORMATTER PESAN #1 (KONFIRMASI UTAMA) & PESAN #2/#3 (ASET)
 # =============================================================================
+def _compute_calibrated_macro_biases(
+    intel: Dict[str, Any],
+    q_scan: Dict[str, Any],
+    fed_liq: Dict[str, Any],
+    etf_whale: Dict[str, Any],
+) -> Tuple[str, str, Dict[str, str]]:
+    """Kalibrasi bias makro awal per aset menggunakan Intermarket, COT, Likuiditas Fed H.4.1, Stablecoin & ETF/Whale."""
+    dxy = float(intel.get("matrix", {}).get("DXY", {}).get("price", 0) or 0)
+    inter_corr = q_scan.get("intermarket_correlation", {}) if isinstance(q_scan, dict) else {}
+    xau_q = q_scan.get("xauusd", {}) if isinstance(q_scan, dict) else {}
+    btc_q = q_scan.get("btcusdt", {}) if isinstance(q_scan, dict) else {}
+
+    liq_regime = str(fed_liq.get("regime", "")).upper()
+    liq_score = 1 if "EXPANSION" in liq_regime else (-1 if "CONTRACTION" in liq_regime else 0)
+
+    # --- Kalibrasi XAUUSD ---
+    xau_votes = liq_score
+    xau_verdict = str(inter_corr.get("xauusd_macro_verdict", "")).upper()
+    cot_bias = str(xau_q.get("cftc_cot", {}).get("cot_institutional_bias", "")).upper()
+    if "BULLISH" in xau_verdict:
+        xau_votes += 1
+    elif "BEARISH" in xau_verdict:
+        xau_votes -= 1
+    if "BULLISH" in cot_bias:
+        xau_votes += 1
+    elif "BEARISH" in cot_bias:
+        xau_votes -= 1
+    if dxy > 0:
+        xau_votes += 1 if dxy < 103.5 else (-1 if dxy > 105.0 else 0)
+
+    bias_xau = "BULLISH" if xau_votes > 0 else ("BEARISH" if xau_votes < 0 else "NEUTRAL")
+
+    # --- Kalibrasi BTCUSDT ---
+    btc_votes = liq_score
+    btc_verdict = str(inter_corr.get("btcusd_macro_verdict", "")).upper()
+    defi_regime = str(btc_q.get("defillama_liquidity", {}).get("liquidity_regime", "")).upper()
+    cp_sent = str((etf_whale.get("cryptopanic_sentiment") or {}).get("overall_sentiment", "")).upper()
+    whale_cnt = int((etf_whale.get("btc_onchain_whales") or {}).get("detected_count", 0) or 0)
+
+    if "RISK_ON" in btc_verdict or "MENDUKUNG" in btc_verdict:
+        btc_votes += 1
+    elif "RISK_OFF" in btc_verdict or "MENEKAN" in btc_verdict:
+        btc_votes -= 1
+    if "INFLOW" in defi_regime or "EXPANSION" in defi_regime:
+        btc_votes += 1
+    elif "OUTFLOW" in defi_regime or "CONTRACTION" in defi_regime:
+        btc_votes -= 1
+    if "BULL" in cp_sent:
+        btc_votes += 1
+    elif "BEAR" in cp_sent:
+        btc_votes -= 1
+    if whale_cnt >= 2:
+        btc_votes += 1
+
+    bias_btc = "BULLISH" if btc_votes > 0 else ("BEARISH" if btc_votes < 0 else "NEUTRAL")
+    notes = {
+        "XAUUSD": f"{bias_xau} (skor:{xau_votes:+d} | COT:{cot_bias or 'N/A'} | FedLiq:{liq_regime.split()[0] if liq_regime else 'N/A'})",
+        "BTCUSDT": f"{bias_btc} (skor:{btc_votes:+d} | Stablecoin:{defi_regime or 'N/A'} | WhaleTx:{whale_cnt} | Sent:{cp_sent or 'N/A'})",
+    }
+    return bias_xau, bias_btc, notes
+
+
 def build_master_confirmation_message(
     trigger: str,
     intel: Dict[str, Any],
@@ -716,7 +778,22 @@ def build_master_confirmation_message(
     us10y_val = levels.get("US10Y") or matrix.get("US10Y", {}).get("price", "N/A")
     sp500_val = levels.get("SP500") or matrix.get("SP500", {}).get("price", "N/A")
     ndx_val = levels.get("NASDAQ100") or matrix.get("NASDAQ100", {}).get("price", "N/A")
-    net_liq_val = intel.get("macro", {}).get("net_liquidity_b", "N/A")
+    fed_h41 = intel.get("fed_net_liquidity_h41") or {}
+    if fed_h41.get("status") == "OK":
+        _d_b = float(fed_h41.get("delta_net_liquidity_b", 0.0))
+        net_liq_val = f"{fed_h41.get('fed_net_liquidity_b', 'N/A')} ({_d_b:+.2f}B | DFII10: {fed_h41.get('dfii10_real_yield_pct', 'N/A')}%)"
+    else:
+        net_liq_val = intel.get("macro", {}).get("net_liquidity_b", "N/A")
+
+    etf_w = intel.get("crypto_etf_whale") or {}
+    _cp_info = etf_w.get("cryptopanic_sentiment") or {}
+    _wh_info = etf_w.get("btc_onchain_whales") or {}
+    _etf_rows = (etf_w.get("btc_spot_etf_flow") or {}).get("recent_table_rows") or []
+    _etf_last = str(_etf_rows[-1])[:75] if _etf_rows else "Standby"
+    etf_whale_line = (
+        f"BTC ETF: {_etf_last} | CryptoPanic: {_cp_info.get('overall_sentiment', 'N/A')} | "
+        f"Whale >=50BTC: {_wh_info.get('detected_count', 0)} tx"
+    )
 
     ob_hm = intel.get("extended", {}).get("btc_orderbook_heatmap", {})
     ob_line = (
@@ -771,6 +848,7 @@ def build_master_confirmation_message(
         f"• Pilar 6 (OHLC Pivot BTC): NH (Sell): {btc_ohlc.get('new_high_NH', 'N/A')} | Mid: {btc_ohlc.get('equilibrium_mid', 'N/A')} | NL (Buy): {btc_ohlc.get('new_low_NL', 'N/A')} [{btc_ohlc.get('spatial_status', 'N/A')}]",
         f"• Pilar 7 (GARCH & CVaR): XAU Vol {xau_garch.get('next_day_volatility_pct', 'N/A')}% (CVaR95: {xau_garch.get('cvar_95_daily_pct', 'N/A')}%) | BTC Vol {btc_garch.get('next_day_volatility_pct', 'N/A')}% (CVaR95: {btc_garch.get('cvar_95_daily_pct', 'N/A')}%)",
         f"• Pilar 8 (COT, On-Chain & L2): Gold COT Net {xau_cot.get('noncomm_net', 'N/A')} ({xau_cot.get('cot_institutional_bias', 'N/A')}) | Stablecoin 7D: {btc_defi.get('net_flow_7d_usd_b', 'N/A')}B | {ob_line}",
+        f"• Arus ETF & Whale BTC: {etf_whale_line}",
         f"• Radar Headline: {news_headline_str[:180]}",
         "",
         "🧠 ANALISA INSTITUTIONAL QUANT STRATEGIST (3 PILAR KEPUTUSAN)",
@@ -893,6 +971,25 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
     q_scan = quant_intel.run_full_quant_scan() if quant_intel is not None else {}
     fomc_timeline = feeds.get_fomc_nfp_history_to_realtime()
     try:
+        intel["fed_net_liquidity_h41"] = (
+            super_macro_radar.get_fed_net_liquidity_snapshot()
+            if hasattr(super_macro_radar, "get_fed_net_liquidity_snapshot")
+            else {}
+        )
+    except Exception as _fl_err:
+        intel["fed_net_liquidity_h41"] = {}
+        print("fed_net_liquidity_h41 scan warning:", _fl_err)
+
+    try:
+        intel["crypto_etf_whale"] = (
+            crypto_etf_whale_intel.collect_crypto_etf_whale_bundle(force_refresh=False)
+            if crypto_etf_whale_intel is not None
+            else {}
+        )
+    except Exception as _ew_err:
+        intel["crypto_etf_whale"] = {}
+        print("crypto_etf_whale scan warning:", _ew_err)
+    try:
         _w7 = web_intel_engine.collect_7_sources_intel("FOMC macro calendar XAUUSD BTCUSDT")
         intel["web_7_sources"] = _w7
     except Exception as _w7e:
@@ -922,20 +1019,29 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
     if not is_auto_scan:
         send_telegram(master_msg)
 
-    dxy = intel["matrix"]["DXY"]["price"]
-    macro_bias = "BULLISH" if (dxy == 0 or dxy < 104.0) else "BEARISH"
+    bias_xau, bias_btc, bias_notes = _compute_calibrated_macro_biases(
+        intel=intel,
+        q_scan=q_scan,
+        fed_liq=intel.get("fed_net_liquidity_h41") or {},
+        etf_whale=intel.get("crypto_etf_whale") or {},
+    )
+    bias_by_sym = {"XAUUSD": bias_xau, "BTCUSDT": bias_btc}
     summary_parts = [master_msg[:1800]]
     master_sent_in_auto = False
     quota_ok_global, quota_msg_global = check_sop_session_and_daily_quota()
 
     for sym in ("XAUUSD", "BTCUSDT"):
+        sym_macro_bias = bias_by_sym.get(sym, "NEUTRAL")
         dmm_cached = quant_dmm_engine.run_all_three_pillars(sym)
-        raw_bundle = alpha_engine.build_cascade_setups(sym, feeds, macro_bias)
+        raw_bundle = alpha_engine.build_cascade_setups(sym, feeds, sym_macro_bias)
         refined_bundle, engine_name = alpha_engine.refine_setups_with_flagship_ai(sym, raw_bundle, intel, ai_router)
-        score = alpha_engine.calculate_confluence_score(sym, intel, macro_bias, refined_bundle.get("mtf_ladder"))
+        score = alpha_engine.calculate_confluence_score(sym, intel, sym_macro_bias, refined_bundle.get("mtf_ladder"))
         passed, errors = alpha_engine.verify_setup_before_send(refined_bundle, blackout, score)
 
-        asset_q = q_scan.get(sym.lower(), {})
+        asset_q = dict(q_scan.get(sym.lower(), {}))
+        asset_q["calibrated_macro_bias"] = bias_notes.get(sym, sym_macro_bias)
+        if sym == "BTCUSDT" and intel.get("crypto_etf_whale"):
+            asset_q["crypto_etf_whale"] = intel["crypto_etf_whale"]
         intraday_setup = refined_bundle.get("setups", {}).get("INTRADAY (M1-M5-M15-M30-H1-H4)", {})
         final_score = score
         try:
