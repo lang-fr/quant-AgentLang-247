@@ -2505,6 +2505,34 @@ def _get_live_wib_news_and_calendar_bundle() -> str:
 
 
 
+
+def _run_telegram_self_diagnosa(user_note: str = "") -> str:
+    import subprocess
+    try:
+        logs = subprocess.check_output(
+            ["journalctl", "-u", "agentlang.service", "-n", "45", "--no-pager"],
+            stderr=subprocess.STDOUT, text=True, timeout=8
+        )
+    except Exception as e:
+        logs = f"Gagal baca log: {e}"
+
+    prompt = (
+        f"Catatan/Keluhan User: {user_note or 'Cek kesehatan sistem & error terbaru'}\n\n"
+        f"LOG TERAKHIR (agentlang.service):\n{logs[-4500:]}\n\n"
+        "Tugasmu sebagai Senior Python DevOps & Quant Engineer:\n"
+        "1. Identifikasi apakah ada error, HTTP 429/500, timeout, atau bug parsing di log.\n"
+        "2. Jelaskan akar masalahnya secara singkat & jelas dalam Bahasa Indonesia.\n"
+        "3. Sebutkan file & fungsi mana di /root/quant-AgentLang-247 yang perlu diperbaiki jika ada."
+    )
+    analysis = ai_router.generate(
+        prompt=prompt,
+        system_instruction="Jawab lugas, teknis tapi mudah dipahami, tanpa halusinasi.",
+        prefer_deep_reasoning=False,
+        role="analysis",
+    )
+    return f"🩺 HASIL DIAGNOSA VPS (agentlang.service):\n\n{analysis or logs[-1500:]}"
+
+
 def telegram_polling_loop():
     if not TELEGRAM_BOT_TOKEN:
         print("TELEGRAM_BOT_TOKEN kosong, listener tidak dijalankan.")
