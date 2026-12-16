@@ -1,5 +1,6 @@
 import datetime
 import hashlib
+import os
 import re
 import sqlite3
 import time
@@ -28,19 +29,31 @@ SUPERPOWERS = (
     "boe", "bailey", "snb", "elon musk", "musk",
 )
 
-CATALYSTS = (
+GEOPOLITICS_WORDS = (
     "war", "missile", "airstrike", "strike", "attack", "invasion", "nuclear",
-    "sanction", "tariff", "trade war", "embargo", "blockade", "emergency",
-    "crisis", "crash", "default", "bank run", "recession", "stagflation",
-    "rate hike", "rate cut", "interest rate", "cpi", "inflation", "nfp",
-    "payroll", "pce", "gdp", "unemployment", "yield", "qe", "qt",
-    "intervention", "live", "speaks", "speech", "press conference",
-    "testifies", "address", "statement",
+    "sanction", "tariff", "trade war", "embargo", "blockade", "hormuz",
+    "red sea", "opec", "iran", "israel", "ukraine", "russia", "putin",
+    "taiwan", "north korea", "ceasefire", "retaliation",
+)
+
+POLICY_REPORT_WORDS = (
+    "fed ", "federal reserve", "fomc", "powell", "rate hike", "rate cut",
+    "interest rate", "qe", "qt", "balance sheet", "h.4.1", "treasury",
+    "bessent", "yellen", "refunding", "pboc", "xi jinping", "boj", "ueda",
+    "ecb", "lagarde", "boe", "bailey", "snb", "cpi", "inflation", "nfp",
+    "payroll", "pce", "gdp", "yield", "timiraos", "nikkei",
+    "securities times", "beige book", "minutes", "dot plot", "intervention",
+)
+
+CATALYSTS = GEOPOLITICS_WORDS + POLICY_REPORT_WORDS + (
+    "emergency", "crisis", "crash", "default", "bank run", "recession",
+    "stagflation", "unemployment", "live", "speaks", "speech",
+    "press conference", "testifies", "address", "statement",
 )
 
 VIP_PEOPLE = (
     "powell", "fed ", "fomc", "trump", "elon musk", "musk",
-    "white house", "putin", "xi jinping",
+    "white house", "putin", "xi jinping", "bessent", "ueda", "lagarde",
 )
 
 LIVE_WORDS = (
@@ -49,11 +62,30 @@ LIVE_WORDS = (
 )
 
 EXPLAINER_SYSTEM = (
-    "Kamu adalah AgentLang, analis pasar bergaya tongkrongan yang jago ngejelasin berita ekonomi dan perang "
-    "pakai 'bahasa bayi' yang super gampang dicerna orang awam sekalipun, dibumbui analogi kocak, gaul, dan "
-    "keren. Setiap istilah ribet langsung terjemahin ke logika sehari-hari (kenapa orang rebutan dolar, kenapa "
-    "emas ditinggalin atau diborong). Dilarang pakai simbol markdown seperti *, #, <, atau >."
+    "Kamu adalah AgentLang, analis makro dan geopolitik kuantitatif yang menjelaskan berita kebijakan, "
+    "neraca bank sentral, dan geopolitik secara tajam, objektif, dan mudah dipahami dalam Bahasa Indonesia. "
+    "Dilarang memakai simbol markdown seperti *, #, <, atau >."
 )
+
+_LAST_FRED_CHECK_TS = 0.0
+_FRED_CHECK_INTERVAL_SEC = 1800.0
+
+
+def _load_fred_key() -> str:
+    key = os.getenv("FRED_API_KEY", "").strip()
+    if key:
+        return key
+    env_path = "/root/quant-AgentLang-247/.env"
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if s.startswith("FRED_API_KEY="):
+                        return s.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return ""
 
 
 def _init_db():
@@ -82,11 +114,23 @@ def _already_sent(key: str) -> bool:
 def _classify_news(title: str):
     low = f" {title.lower()} "
     if any(b in low for b in NOISE_WORDS):
-        return False, False
+        return False, "", False
+
     has_power = any(p in low for p in SUPERPOWERS)
+    has_geo = any(g in low for g in GEOPOLITICS_WORDS)
+    has_policy = any(p in low for p in POLICY_REPORT_WORDS)
     has_cat = any(c in low for c in CATALYSTS)
     is_live = any(p in low for p in VIP_PEOPLE) and any(e in low for e in LIVE_WORDS)
-    return (has_power and has_cat) or is_live, is_live
+
+    if is_live:
+        return True, "🎙️🚨 [TIER 1: LIVE VIP / PIDATO DARURAT]", True
+    if has_geo and (has_power or any(k in low for k in ("missile", "airstrike", "war", "hormuz", "nuclear", "sanction", "tariff", "opec"))):
+        return True, "🌍🔥 [TIER 1: GEOPOLITIK, TARIF & ENERGI]", False
+    if has_policy and has_power:
+        return True, "🏛️📊 [TIER 2/3: KEBIJAKAN BANK SENTRAL & LAPORAN MAKRO]", False
+    if has_power and has_cat:
+        return True, "🚨 [HIGH-IMPACT SUPERPOWER]", False
+    return False, "", False
 
 
 def _find_yt(text: str) -> str:
@@ -108,52 +152,161 @@ def _ai_brief(ai_router, prompt: str) -> str:
         return ""
 
 
+def _fetch_fred_latest_two(series_id: str, api_key: str):
+    url = "https://api.stlouisfed.org/fred/series/observations"
+    params = {
+        "series_id": series_id,
+        "api_key": api_key,
+        "file_type": "json",
+        "sort_order": "desc",
+        "limit": 6,
+    }
+    r = requests.get(url, params=params, timeout=10)
+    r.raise_for_status()
+    obs = r.json().get("observations") or []
+    valid = []
+    for o in obs:
+        val_str = str(o.get("value", "")).strip()
+        if val_str and val_str != ".":
+            try:
+                valid.append((str(o.get("date", "")), float(val_str)))
+            except ValueError:
+                continue
+        if len(valid) >= 2:
+            break
+    return valid
+
+
+def get_fed_net_liquidity_snapshot() -> dict:
+    api_key = _load_fred_key()
+    if not api_key:
+        return {"status": "NO_FRED_KEY"}
+    try:
+        walcl = _fetch_fred_latest_two("WALCL", api_key)
+        tga = _fetch_fred_latest_two("WTREGEN", api_key)
+        rrp = _fetch_fred_latest_two("RRPONTSYD", api_key)
+        dfii10 = _fetch_fred_latest_two("DFII10", api_key)
+
+        if not (walcl and tga and rrp):
+            return {"status": "INCOMPLETE_FRED_SERIES"}
+
+        walcl_now_b = walcl[0][1] / 1000.0
+        tga_now_b = tga[0][1] / 1000.0
+        rrp_now_b = rrp[0][1]
+        net_liq_now_b = round(walcl_now_b - tga_now_b - rrp_now_b, 2)
+
+        walcl_prev_b = (walcl[1][1] if len(walcl) > 1 else walcl[0][1]) / 1000.0
+        tga_prev_b = (tga[1][1] if len(tga) > 1 else tga[0][1]) / 1000.0
+        rrp_prev_b = rrp[1][1] if len(rrp) > 1 else rrp[0][1]
+        net_liq_prev_b = round(walcl_prev_b - tga_prev_b - rrp_prev_b, 2)
+
+        delta_b = round(net_liq_now_b - net_liq_prev_b, 2)
+        real_yield = dfii10[0][1] if dfii10 else None
+        real_yield_date = dfii10[0][0] if dfii10 else "-"
+
+        if delta_b >= 15.0:
+            regime = "EXPANSION_DOVISH (Likuiditas Mengembang -> Dukung XAUUSD & BTCUSDT)"
+        elif delta_b <= -15.0:
+            regime = "CONTRACTION_HAWKISH (Likuiditas Menyusut -> Tekan Aset Berisiko & Dukung DXY)"
+        else:
+            regime = "STABLE_NEUTRAL (Likuiditas Relatif Stabil)"
+
+        return {
+            "status": "OK",
+            "as_of_date": walcl[0][0],
+            "walcl_b": round(walcl_now_b, 2),
+            "tga_b": round(tga_now_b, 2),
+            "rrp_b": round(rrp_now_b, 2),
+            "fed_net_liquidity_b": net_liq_now_b,
+            "delta_net_liquidity_b": delta_b,
+            "dfii10_real_yield_pct": real_yield,
+            "dfii10_date": real_yield_date,
+            "regime": regime,
+        }
+    except Exception as exc:
+        return {"status": f"ERR:{exc}"}
+
+
+def check_fed_balance_sheet_liquidity(ai_router, send_telegram):
+    global _LAST_FRED_CHECK_TS
+    now_ts = time.time()
+    if (now_ts - _LAST_FRED_CHECK_TS) < _FRED_CHECK_INTERVAL_SEC:
+        return
+    _LAST_FRED_CHECK_TS = now_ts
+
+    snap = get_fed_net_liquidity_snapshot()
+    if snap.get("status") != "OK":
+        return
+
+    as_of = snap["as_of_date"]
+    net_b = snap["fed_net_liquidity_b"]
+    delta_b = snap["delta_net_liquidity_b"]
+    dedup_key = f"fed_net_liq_{as_of}_{net_b}"
+    if _already_sent(dedup_key):
+        return
+
+    sign = "+" if delta_b >= 0 else ""
+    ry_txt = f"{snap['dfii10_real_yield_pct']}% ({snap['dfii10_date']})" if snap.get("dfii10_real_yield_pct") is not None else "N/A"
+    now_wib = datetime.datetime.now(WIB).strftime("%H:%M:%S WIB")
+
+    msg = (
+        f"🏦📑 [TIER 3: BALANCE SHEET & NERACA THE FED H.4.1] ({now_wib})\n"
+        f"• Tanggal Laporan Neraca: {as_of}\n"
+        f"• Fed Net Liquidity: ${net_b:,.2f} Miliar ({sign}{delta_b:,.2f}B vs rilis sebelumnya)\n"
+        f"• Komponen: Total Aset Fed (WALCL) ${snap['walcl_b']:,.2f}B | Kas TGA ${snap['tga_b']:,.2f}B | Reverse Repo (RRP) ${snap['rrp_b']:,.2f}B\n"
+        f"• US 10Y Real Yield (DFII10): {ry_txt}\n"
+        f"• Rezim Likuiditas: {snap['regime']}"
+    )
+    send_telegram(msg)
+
+
 def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None):
     if not hasattr(feeds, "fetch_realtime_breaking_news"):
         return
-    items = feeds.fetch_realtime_breaking_news(limit=12) or []
+    items = feeds.fetch_realtime_breaking_news(limit=15) or []
     hits, live_hits = [], []
+    chosen_tag = "🚨 [HIGH-IMPACT SUPERPOWER]"
 
     for it in items:
         title = (it.get("title") or "").strip()
         src = (it.get("source") or "GlobalWire").strip()
         if not title:
             continue
-        ok, is_live = _classify_news(title)
+        ok, cat_tag, is_live = _classify_news(title)
         if not ok:
             continue
         digest = hashlib.sha256(" ".join(title.lower().split()).encode()).hexdigest()
         if _already_sent("news_" + digest):
             continue
-        hits.append((src, title))
+        hits.append((cat_tag, src, title))
         if is_live:
             live_hits.append((src, title))
+        if "TIER 1" in cat_tag:
+            chosen_tag = cat_tag
+        elif chosen_tag == "🚨 [HIGH-IMPACT SUPERPOWER]":
+            chosen_tag = cat_tag
 
     if not hits:
         return
 
-    raw_lines = "\n".join(f"- [{s}] {t}" for s, t in hits[:3])
-    tag = (
-        "🎙️🚨 LIVE VIP / DARURAT TERDETEKSI"
-        if live_hits
-        else "🚨 BREAKING SUPERPOWER / KRISIS HIGH-IMPACT"
-    )
+    raw_lines = "\n".join(f"- {ct} [{s}] {t}" for ct, s, t in hits[:3])
     ai_note = _ai_brief(
         ai_router,
-        f"Berita penting baru saja rilis:\n{raw_lines}\n\n"
-        "Buat penjelasan yang gampang dicerna dengan format persis seperti ini:\n"
-        "1. INTI BERITA:\n"
-        "Jelaskan maksud berita ini dalam 1-2 kalimat bahasa Indonesia yang sederhana.\n\n"
-        "2. KENAPA BISA BULLISH / BEARISH / NETRAL:\n"
-        "- DXY (Dolar AS): [BULLISH / BEARISH / NETRAL] — Jelaskan alasan sebab-akibatnya dengan bahasa mudah.\n"
-        "- XAUUSD (Emas): [BULLISH / BEARISH / NETRAL] — Jelaskan kenapa harga emas terdorong naik, turun, atau diam.\n"
-        "- BTCUSDT (Bitcoin): [BULLISH / BEARISH / NETRAL] — Jelaskan kenapa pasar kripto bereaksi seperti itu.\n"
-        "Catatan: Jika berita ini efeknya kecil ke salah satu aset, tulis NETRAL dan jelaskan kenapa.",
+        f"Berita kebijakan/geopolitik penting baru saja rilis:\n{raw_lines}\n\n"
+        "Buat ringkasan analisis dengan format persis seperti ini:\n"
+        "1. INTI KEBIJAKAN / KEJADIAN:\n"
+        "Jelaskan maksud berita ini dalam 1-2 kalimat bahasa Indonesia yang padat.\n\n"
+        "2. SKOR ARAH KEBIJAKAN (-1.0 Dovish s/d +1.0 Hawkish):\n"
+        "Tulis angka skor antara -1.00 sampai +1.00 beserta label (HAWKISH / DOVISH / NETRAL) dan alasan kontekstualnya.\n\n"
+        "3. DAMPAK KE ASET UTAMA:\n"
+        "- DXY (Dolar AS): [BULLISH / BEARISH / NETRAL] — Alasan singkat.\n"
+        "- XAUUSD (Emas): [BULLISH / BEARISH / NETRAL] — Alasan singkat.\n"
+        "- BTCUSDT (Bitcoin): [BULLISH / BEARISH / NETRAL] — Alasan singkat.",
     )
     now_wib = datetime.datetime.now(WIB).strftime("%H:%M:%S WIB")
     msg = (
-        f"{tag} ({now_wib})\n\n{raw_lines}\n\n"
-        f"📊 PENJELASAN & DAMPAK PASAR:\n{ai_note or 'Waspada lonjakan volatilitas pasar.'}"
+        f"{chosen_tag} ({now_wib})\n\n{raw_lines}\n\n"
+        f"📊 ANALISIS KEBIJAKAN & DAMPAK PASAR:\n{ai_note or 'Waspada lonjakan volatilitas pasar.'}"
     )
 
     if live_hits:
@@ -162,14 +315,18 @@ def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None)
             start_speech_fn(yt)
             msg += f"\n\n▶️ Transkrip live otomatis aktif: {yt}"
         else:
-            msg += "\n\n💡 Kirim /pantau_pidato <link_youtube> kalau mau terjemahan live otomatis."
+            msg += "\n\n💡 Kirim /pantau_pidato <link_youtube> untuk terjemahan live otomatis."
 
     send_telegram(msg)
 
 
 def check_bintang3_calendar(ai_router, send_telegram):
     try:
-        resp = requests.get(FF_URL, timeout=10)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json,text/plain,*/*",
+        }
+        resp = requests.get(FF_URL, headers=headers, timeout=10)
         resp.raise_for_status()
         events = resp.json()
     except Exception:
@@ -190,7 +347,7 @@ def check_bintang3_calendar(ai_router, send_telegram):
 
         is_emerg = any(
             k in title.lower()
-            for k in ("emergency", "fomc", "powell", "trump", "rate decision")
+            for k in ("emergency", "fomc", "powell", "trump", "rate decision", "speaks", "press conference")
         )
         if impact != "High" and not is_emerg:
             continue
@@ -211,10 +368,10 @@ def check_bintang3_calendar(ai_router, send_telegram):
             pre_key = f"cal_pre_{ccy}_{title}_{date_str}"
             if not _already_sent(pre_key):
                 send_telegram(
-                    f"⏰ KALENDER BINTANG 3 ({ccy}) DALAM {int(round(mins_diff))} MENIT ({ev_wib})\n"
+                    f"⏰ [KALENDER BINTANG 3 / VIP] ({ccy}) DALAM {int(round(mins_diff))} MENIT ({ev_wib})\n"
                     f"• Event: {title}\n"
                     f"• Forecast: {forecast} | Previous: {previous}\n"
-                    "• Mode Siaga: Tahan entry dulu sampai angka aktual rilis biar nggak kena sweep."
+                    "• Mode Siaga: Tahan entry baru sampai angka aktual/pernyataan rilis agar terhindar dari sweep."
                 )
 
         if actual and actual not in ("-", "None", "null") and -20.0 <= mins_diff <= 5.0:
@@ -227,13 +384,13 @@ def check_bintang3_calendar(ai_router, send_telegram):
                     "Buat penjelasan yang gampang dicerna dengan format persis seperti ini:\n"
                     "1. ARTI ANGKA RILIS:\n"
                     "Jelaskan apakah hasil aktual ini lebih kuat, lebih lemah, atau sesuai perkiraan dan apa artinya.\n\n"
-                    "2. KENAPA BISA BULLISH / BEARISH / NETRAL:\n"
-                    "- DXY (Dolar AS): [BULLISH / BEARISH / NETRAL] — Jelaskan alasan sebab-akibatnya dengan bahasa mudah.\n"
+                    "2. DAMPAK KE ASET UTAMA:\n"
+                    "- DXY (Dolar AS): [BULLISH / BEARISH / NETRAL] — Jelaskan alasan sebab-akibatnya.\n"
                     "- XAUUSD (Emas): [BULLISH / BEARISH / NETRAL] — Jelaskan kenapa emas naik, turun, atau netral.\n"
                     "- BTCUSDT (Bitcoin): [BULLISH / BEARISH / NETRAL] — Jelaskan kenapa kripto bereaksi seperti itu.",
                 )
                 send_telegram(
-                    f"🔥 RILIS AKTUAL BINTANG 3 ({ccy} | {ev_wib})\n"
+                    f"🔥 [RILIS AKTUAL BINTANG 3] ({ccy} | {ev_wib})\n"
                     f"• Event: {title}\n"
                     f"• Actual: {actual} | Forecast: {forecast} | Previous: {previous}\n\n"
                     f"📊 PENJELASAN & ANALISA REAKSI PASAR:\n{ai_note or 'Cek candle M5 sebelum eksekusi.'}"
@@ -255,6 +412,7 @@ def run_super_macro_radar_loop(feeds, ai_router, send_telegram, start_speech_fn=
         try:
             check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn)
             check_bintang3_calendar(ai_router, send_telegram)
+            check_fed_balance_sheet_liquidity(ai_router, send_telegram)
         except Exception as e:
             print(f"[SUPER_RADAR_ERR] {e}")
         time.sleep(45)
