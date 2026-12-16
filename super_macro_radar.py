@@ -14,57 +14,62 @@ FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 MAJOR_CCY = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
 
 NOISE_WORDS = (
-    "$amzn", "$aapl", "$tsla", "$msft", "$meta", "$googl", "$nflx", "$nvda",
-    "earnings", "eps ", "dividend", "stock split", "box office", "quarterly",
-    "interest rate probabilities",
+    "$amzn", "$aapl", "$tsla", "$msft", "$meta", "$googl", "$nflx",
+    "dividend", "stock split", "box office", "interest rate probabilities",
 )
 
 SUPERPOWERS = (
     "united states", "u.s.", "us ", "america", "white house", "fed ",
-    "federal reserve", "fomc", "powell", "treasury", "bessent", "yellen",
-    "trump", "china", "chinese", "pboc", "beijing", "xi jinping",
-    "russia", "russian", "putin", "kremlin", "moscow", "ukraine", "iran",
-    "israel", "gaza", "lebanon", "syria", "taiwan", "north korea", "hormuz",
-    "red sea", "opec", "nato", "brics", "boj", "ueda", "ecb", "lagarde",
-    "boe", "bailey", "snb", "elon musk", "musk",
+    "federal reserve", "fomc", "kevin warsh", "warsh", "treasury", "bessent",
+    "lutnick", "trump", "china", "chinese", "pboc", "pan gongsheng", "beijing",
+    "xi jinping", "russia", "russian", "putin", "kremlin", "moscow", "ukraine",
+    "iran", "israel", "gaza", "lebanon", "syria", "taiwan", "north korea",
+    "hormuz", "red sea", "opec", "nato", "brics", "boj", "ueda", "ecb",
+    "lagarde", "boe", "bailey", "snb", "elon musk", "musk",
+    "nvidia", "nvda", "jensen huang", "jensen",
 )
 
 GEOPOLITICS_WORDS = (
     "war", "missile", "airstrike", "strike", "attack", "invasion", "nuclear",
     "sanction", "tariff", "trade war", "embargo", "blockade", "hormuz",
     "red sea", "opec", "iran", "israel", "ukraine", "russia", "putin",
-    "taiwan", "north korea", "ceasefire", "retaliation",
+    "taiwan", "north korea", "ceasefire", "retaliation", "export control",
+    "chip ban", "semiconductor",
 )
 
 POLICY_REPORT_WORDS = (
-    "fed ", "federal reserve", "fomc", "powell", "rate hike", "rate cut",
-    "interest rate", "qe", "qt", "balance sheet", "h.4.1", "treasury",
-    "bessent", "yellen", "refunding", "pboc", "xi jinping", "boj", "ueda",
-    "ecb", "lagarde", "boe", "bailey", "snb", "cpi", "inflation", "nfp",
-    "payroll", "pce", "gdp", "yield", "timiraos", "nikkei",
-    "securities times", "beige book", "minutes", "dot plot", "intervention",
+    "fed ", "federal reserve", "fomc", "kevin warsh", "warsh", "rate hike",
+    "rate cut", "interest rate", "qe", "qt", "balance sheet", "h.4.1",
+    "treasury", "bessent", "lutnick", "refunding", "pboc", "pan gongsheng",
+    "xi jinping", "boj", "ueda", "ecb", "lagarde", "boe", "bailey", "snb",
+    "cpi", "inflation", "nfp", "payroll", "pce", "gdp", "yield", "timiraos",
+    "nikkei", "securities times", "beige book", "minutes", "dot plot",
+    "intervention", "nvidia", "nvda", "jensen huang", "ai chip", "guidance",
+    "earnings", "capex",
 )
 
 CATALYSTS = GEOPOLITICS_WORDS + POLICY_REPORT_WORDS + (
     "emergency", "crisis", "crash", "default", "bank run", "recession",
-    "stagflation", "unemployment", "live", "speaks", "speech",
-    "press conference", "testifies", "address", "statement",
+    "stagflation", "unemployment", "live", "speaks", "speech", "keynote",
+    "gtc", "press conference", "testifies", "address", "statement",
 )
 
 VIP_PEOPLE = (
-    "powell", "fed ", "fomc", "trump", "elon musk", "musk",
-    "white house", "putin", "xi jinping", "bessent", "ueda", "lagarde",
+    "kevin warsh", "warsh", "fed ", "fomc", "trump", "elon musk", "musk",
+    "white house", "putin", "xi jinping", "bessent", "lutnick",
+    "pan gongsheng", "ueda", "lagarde", "jensen huang", "jensen", "nvidia",
 )
 
 LIVE_WORDS = (
-    "live", "speaks", "speech", "press conference", "presser", "testifies",
-    "address", "emergency", "announcement", "town hall", "x space",
+    "live", "speaks", "speech", "keynote", "gtc", "press conference",
+    "presser", "testifies", "address", "emergency", "announcement",
+    "town hall", "x space",
 )
 
 EXPLAINER_SYSTEM = (
-    "Kamu adalah AgentLang, analis makro dan geopolitik kuantitatif yang menjelaskan berita kebijakan, "
-    "neraca bank sentral, dan geopolitik secara tajam, objektif, dan mudah dipahami dalam Bahasa Indonesia. "
-    "Dilarang memakai simbol markdown seperti *, #, <, atau >."
+    "Kamu adalah AgentLang, analis makro, teknologi AI, dan geopolitik kuantitatif yang menjelaskan berita "
+    "kebijakan The Fed (Kevin Warsh), pergerakan semikonduktor/NVIDIA (Jensen Huang), dan geopolitik secara "
+    "tajam, objektif, dan mudah dipahami dalam Bahasa Indonesia. Dilarang memakai simbol markdown seperti *, #, <, atau >."
 )
 
 _LAST_FRED_CHECK_TS = 0.0
@@ -121,9 +126,14 @@ def _classify_news(title: str):
     has_policy = any(p in low for p in POLICY_REPORT_WORDS)
     has_cat = any(c in low for c in CATALYSTS)
     is_live = any(p in low for p in VIP_PEOPLE) and any(e in low for e in LIVE_WORDS)
+    is_nvda_vip = any(k in low for k in ("jensen huang", "jensen", "nvidia", "nvda")) and (
+        has_cat or any(k in low for k in ("ceo", "chip", "ai", "china", "tariff", "ban", "deal", "revenue"))
+    )
 
     if is_live:
-        return True, "🎙️🚨 [TIER 1: LIVE VIP / PIDATO DARURAT]", True
+        return True, "🎙️🚨 [TIER 1: LIVE VIP / KEYNOTE & PIDATO DARURAT]", True
+    if is_nvda_vip:
+        return True, "🟢⚡ [TIER 1/2: NVIDIA & JENSEN HUANG AI CATALYST]", False
     if has_geo and (has_power or any(k in low for k in ("missile", "airstrike", "war", "hormuz", "nuclear", "sanction", "tariff", "opec"))):
         return True, "🌍🔥 [TIER 1: GEOPOLITIK, TARIF & ENERGI]", False
     if has_policy and has_power:
@@ -292,12 +302,12 @@ def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None)
     raw_lines = "\n".join(f"- {ct} [{s}] {t}" for ct, s, t in hits[:3])
     ai_note = _ai_brief(
         ai_router,
-        f"Berita kebijakan/geopolitik penting baru saja rilis:\n{raw_lines}\n\n"
+        f"Berita kebijakan/geopolitik/AI penting baru saja rilis:\n{raw_lines}\n\n"
         "Buat ringkasan analisis dengan format persis seperti ini:\n"
         "1. INTI KEBIJAKAN / KEJADIAN:\n"
         "Jelaskan maksud berita ini dalam 1-2 kalimat bahasa Indonesia yang padat.\n\n"
-        "2. SKOR ARAH KEBIJAKAN (-1.0 Dovish s/d +1.0 Hawkish):\n"
-        "Tulis angka skor antara -1.00 sampai +1.00 beserta label (HAWKISH / DOVISH / NETRAL) dan alasan kontekstualnya.\n\n"
+        "2. SKOR ARAH SENTIMEN (-1.0 Dovish/Risk-On s/d +1.0 Hawkish/Risk-Off):\n"
+        "Tulis angka skor antara -1.00 sampai +1.00 beserta label (HAWKISH / DOVISH / RISK-ON AI / RISK-OFF) dan alasan kontekstualnya.\n\n"
         "3. DAMPAK KE ASET UTAMA:\n"
         "- DXY (Dolar AS): [BULLISH / BEARISH / NETRAL] — Alasan singkat.\n"
         "- XAUUSD (Emas): [BULLISH / BEARISH / NETRAL] — Alasan singkat.\n"
@@ -347,7 +357,7 @@ def check_bintang3_calendar(ai_router, send_telegram):
 
         is_emerg = any(
             k in title.lower()
-            for k in ("emergency", "fomc", "powell", "trump", "rate decision", "speaks", "press conference")
+            for k in ("emergency", "fomc", "warsh", "trump", "rate decision", "speaks", "press conference")
         )
         if impact != "High" and not is_emerg:
             continue

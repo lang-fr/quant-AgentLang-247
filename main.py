@@ -1141,7 +1141,7 @@ def auto_breaking_news_watcher_loop():
                     fresh_batch.append(item)
 
             macro_kw = (
-                "fed", "fomc", "powell", "cpi", "pce", "nfp", "payroll", "inflation",
+                "fed", "fomc", "warsh", "cpi", "pce", "nfp", "payroll", "inflation",
                 "rate", "yield", "treasury", "gold", "xau", "dxy", "dollar", "usd",
                 "btc", "bitcoin", "crypto", "etf", "tariff", "trump", "war", "iran",
                 "russia", "ukraine", "china", "boj", "ecb", "rbnz", "boe", "gdp", "oil", "opec"
@@ -1182,7 +1182,7 @@ def live_speech_continuous_worker(youtube_url: str):
 
     send_telegram(
         "🎙️ MONITOR PIDATO LIVE AKTIF (Otomatis tiap 45 detik)\n"
-        "Sistem akan otomatis menerjemahkan setiap ucapan baru The Fed / Trump dan menyimpulkan arah XAUUSD & BTCUSDT.\n"
+        "Sistem akan otomatis menerjemahkan setiap ucapan baru The Fed (Kevin Warsh) / Trump dan menyimpulkan arah XAUUSD & BTCUSDT.\n"
         "Ketik /stop_pidato kapan saja untuk menghentikan pantauan."
     )
 
@@ -1205,7 +1205,7 @@ def live_speech_continuous_worker(youtube_url: str):
             SPEECH_WATCH_STATE["last_tail"] = current_text
             snippet = current_text[-1200:]
             prompt = (
-                f"Potongan ucapan terbaru dari pidato live The Fed / Trump:\n\"{snippet}\"\n\n"
+                f"Potongan ucapan terbaru dari pidato live The Fed (Kevin Warsh) / Trump:\n\"{snippet}\"\n\n"
                 f"1. Terjemahkan inti ucapan ini ke Bahasa Indonesia (2-3 kalimat padat).\n"
                 f"2. Klasifikasikan nada: HAWKISH (USD naik, XAUUSD turun) atau DOVISH (USD turun, XAUUSD naik) atau NETRAL.\n"
                 f"3. Arah proyeksi XAUUSD & BTCUSDT saat pidato berlanjut/selesai."

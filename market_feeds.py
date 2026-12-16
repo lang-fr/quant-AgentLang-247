@@ -482,7 +482,7 @@ class InstitutionalMarketFeeds:
             ("Investing_Macro", "https://www.investing.com/rss/news_25.rss"),
         ]
         keywords = (
-            "fed", "powell", "fomc", "rate", "inflation", "cpi", "ppi", "nfp", "payroll",
+            "fed", "warsh", "fomc", "rate", "inflation", "cpi", "ppi", "nfp", "payroll",
             "trump", "tariff", "treasury", "yield", "dollar", "dxy", "gold", "xau",
             "bitcoin", "btc", "crypto", "sec", "etf", "war", "oil", "recession", "jerome",
             "bessent", "cut", "hike", "emergency", "breaking",
