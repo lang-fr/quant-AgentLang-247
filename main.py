@@ -1996,7 +1996,7 @@ def _load_ff_cached_events() -> list:
         en = (now_u + _dt.timedelta(days=2)).strftime("%Y-%m-%d 23:59")
         mfb_url = (
             f"https://www.myfxbook.com/calendar_statement.xml?start={st}&end={en}"
-            "&filter=1-2-3_USD-CNY-EUR-GBP-JPY-CAD-AUD-NZD-CHF-SGD-HKD-SEK-NOK-RUB&calPeriod=10"
+            "&filter=1-2-3_USD-CNY-EUR-GBP-JPY-CAD-AUD-NZD-CHF-SGD-HKD-SEK-NOK-RUB-RUB&calPeriod=10"
         )
         resp = _rq.get(mfb_url, headers=headers, timeout=10)
         if resp.status_code == 200 and "<event>" in resp.text:
