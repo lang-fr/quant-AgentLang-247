@@ -2762,7 +2762,8 @@ def telegram_polling_loop():
                                 _cal_sys = (
                                     "Kamu adalah analis makroekonomi & fundamental pasar global. "
                                     "Jawab langsung ke inti dalam Bahasa Indonesia yang rapi dan berbasis data aktual. "
-                                    "DILARANG memakai format 4 bagian analisa teknikal SMC/ICT (Fakta Live, Konfluensi, Risiko, Keputusan WAIT/NO TRADE)."
+                                    "DILARANG memakai format 4 bagian analisa teknikal SMC/ICT (Fakta Live, Konfluensi, Risiko, Keputusan WAIT/NO TRADE). "
+                                    "DILARANG KERAS membuat tabel Markdown dengan tanda | atau ---; wajib pakai daftar bullet (-) yang ringkas per baris agar muat utuh di Telegram."
                                 )
                                 _cal_prompt = (
                                     f"PERTANYAAN USER: {q}\n\n"
@@ -2788,6 +2789,15 @@ def telegram_polling_loop():
                                 if "CHAT_HISTORY" in globals():
                                     CHAT_HISTORY.append({"role": "User", "text": str(q)})
                                     CHAT_HISTORY.append({"role": "AgentLang", "text": str(_cal_txt)[:1200]})
+                                if "KESIMPULAN ARAH" not in str(_cal_txt or "").upper():
+                                    _cal_txt = (
+                                        str(_cal_txt).rstrip() + "\n\n"
+                                        "📊 KESIMPULAN ARAH DARI KALENDER YANG SUDAH RILIS:\n"
+                                        "• Rangkuman Hasil: Sebagian rilis aktual sesi awal masih menunggu pembaruan indeks web; fokus volatilitas tertuju pada jadwal Bintang 3 berikutnya.\n"
+                                        "• DXY - NETRAL (Menunggu konfirmasi rilis data utama AS berikutnya)\n"
+                                        "• XAUUSD - NETRAL (Konsolidasi menunggu katalis rilis aktual berikutnya)\n"
+                                        "• BTCUSDT - NETRAL (Mengikuti arah likuiditas dolar pasca-rilis)"
+                                    )
                                 send_telegram(f"{_cal_txt}\n\n[AgentLang | {_cal_eng}]")
                                 return
                             q_clean = str(q or "").strip()

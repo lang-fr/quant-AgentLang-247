@@ -297,7 +297,7 @@ class FlagshipAIRouter:
             msgs.append({"role": "system", "content": str(system_instruction)[:2000]})
         msgs.append({"role": "user", "content": str(prompt)[:6800]})
 
-        g_models = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b") if prefer_deep else ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
+        g_models = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile") if prefer_deep else ("llama-3.3-70b-versatile", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
         for gm in g_models:
             if "_is_model_ready" in globals() and not _is_model_ready(f"grq:{gm}"):
                 continue
