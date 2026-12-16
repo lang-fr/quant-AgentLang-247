@@ -14,66 +14,73 @@ FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 MAJOR_CCY = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK"}
 
 NOISE_WORDS = (
-    "$amzn", "$aapl", "$tsla", "$msft", "$meta", "$googl", "$nflx",
-    "dividend", "stock split", "box office", "interest rate probabilities",
+    "$amzn", "$aapl", "$tsla", "$msft", "$meta", "$googl", "$nflx", "$nvda",
+    "earnings", "eps ", "dividend", "stock split", "box office", "quarterly",
+    "interest rate probabilities", "horoscope", "lifestyle", "celebrity",
 )
 
 SUPERPOWERS = (
-    "united states", "u.s.", "us ", "america", "white house", "fed ",
-    "federal reserve", "fomc", "kevin warsh", "warsh", "treasury", "bessent",
-    "lutnick", "trump", "china", "chinese", "pboc", "pan gongsheng", "beijing",
-    "xi jinping", "russia", "russian", "putin", "kremlin", "moscow", "ukraine",
-    "iran", "israel", "gaza", "lebanon", "syria", "taiwan", "north korea",
-    "hormuz", "red sea", "opec", "nato", "brics", "boj", "ueda", "ecb",
-    "lagarde", "boe", "bailey", "snb", "elon musk", "musk",
-    "nvidia", "nvda", "jensen huang", "jensen",
+    "united states", "u.s.", "us ", "america", "white house", "fed ", "fomc",
+    "federal reserve", "powell", "warsh", "treasury", "bessent", "yellen",
+    "trump", "china", "chinese", "pboc", "beijing", "xi jinping",
+    "russia", "russian", "putin", "kremlin", "moscow", "ukraine", "iran",
+    "israel", "gaza", "lebanon", "syria", "taiwan", "north korea", "hormuz",
+    "red sea", "opec", "nato", "brics", "boj", "ueda", "ecb", "lagarde",
+    "boe", "bailey", "snb", "elon musk", "musk", "nvidia", "jensen",
 )
 
 GEOPOLITICS_WORDS = (
     "war", "missile", "airstrike", "strike", "attack", "invasion", "nuclear",
     "sanction", "tariff", "trade war", "embargo", "blockade", "hormuz",
     "red sea", "opec", "iran", "israel", "ukraine", "russia", "putin",
-    "taiwan", "north korea", "ceasefire", "retaliation", "export control",
-    "chip ban", "semiconductor",
+    "taiwan", "north korea", "ceasefire", "retaliation", "military",
 )
 
 POLICY_REPORT_WORDS = (
-    "fed ", "federal reserve", "fomc", "kevin warsh", "warsh", "rate hike",
-    "rate cut", "interest rate", "qe", "qt", "balance sheet", "h.4.1",
-    "treasury", "bessent", "lutnick", "refunding", "pboc", "pan gongsheng",
-    "xi jinping", "boj", "ueda", "ecb", "lagarde", "boe", "bailey", "snb",
-    "cpi", "inflation", "nfp", "payroll", "pce", "gdp", "yield", "timiraos",
-    "nikkei", "securities times", "beige book", "minutes", "dot plot",
-    "intervention", "nvidia", "nvda", "jensen huang", "ai chip", "guidance",
-    "earnings", "capex",
+    "fed ", "federal reserve", "fomc", "powell", "warsh", "rate hike", "rate cut",
+    "interest rate", "qe", "qt", "balance sheet", "h.4.1", "treasury",
+    "bessent", "yellen", "refunding", "pboc", "xi jinping", "boj", "ueda",
+    "ecb", "lagarde", "boe", "bailey", "snb", "cpi", "ppi", "inflation", "nfp",
+    "non-farm", "payroll", "pce", "gdp", "yield", "timiraos", "nikkei",
+    "securities times", "beige book", "minutes", "dot plot", "intervention",
+    "unemployment", "jobless claims", "retail sales", "ism ", "pmi",
+)
+
+STANDALONE_HIGH_IMPACT = (
+    "cpi ", "core cpi", "nfp ", "non-farm", "nonfarm", "fomc", "rate decision",
+    "interest rate", "rate cut", "rate hike", "pce ", "core pce", "ppi ",
+    "gdp ", "powell", "warsh", "emergency", "tariff", "airstrike", "missile",
+    "nuclear", "hormuz", "opec", "gold surges", "gold plunges", "gold hits",
+    "bitcoin surges", "bitcoin plunges", "btc surges", "btc plunges",
+    "dxy surges", "dxy plunges", "yields surge", "yields plunge",
 )
 
 CATALYSTS = GEOPOLITICS_WORDS + POLICY_REPORT_WORDS + (
     "emergency", "crisis", "crash", "default", "bank run", "recession",
-    "stagflation", "unemployment", "live", "speaks", "speech", "keynote",
-    "gtc", "press conference", "testifies", "address", "statement",
+    "stagflation", "unemployment", "live", "speaks", "speech",
+    "press conference", "testifies", "address", "statement", "breaking",
 )
 
 VIP_PEOPLE = (
-    "kevin warsh", "warsh", "fed ", "fomc", "trump", "elon musk", "musk",
-    "white house", "putin", "xi jinping", "bessent", "lutnick",
-    "pan gongsheng", "ueda", "lagarde", "jensen huang", "jensen", "nvidia",
+    "powell", "warsh", "fed ", "fomc", "trump", "elon musk", "musk",
+    "white house", "putin", "xi jinping", "bessent", "ueda", "lagarde", "jensen",
 )
 
 LIVE_WORDS = (
-    "live", "speaks", "speech", "keynote", "gtc", "press conference",
-    "presser", "testifies", "address", "emergency", "announcement",
-    "town hall", "x space",
+    "live", "speaks", "speech", "press conference", "presser", "testifies",
+    "address", "emergency", "announcement", "town hall", "x space", "keynote",
 )
 
 EXPLAINER_SYSTEM = (
-    "Kamu adalah AgentLang, analis makro, teknologi AI, dan geopolitik kuantitatif yang menjelaskan berita "
-    "kebijakan The Fed (Kevin Warsh), pergerakan semikonduktor/NVIDIA (Jensen Huang), dan geopolitik secara "
-    "tajam, objektif, dan mudah dipahami dalam Bahasa Indonesia. Dilarang memakai simbol markdown seperti *, #, <, atau >."
+    "Kamu adalah AgentLang, analis makro dan geopolitik kuantitatif yang menjelaskan berita kebijakan, "
+    "neraca bank sentral, dan geopolitik secara tajam, objektif, dan mudah dipahami dalam Bahasa Indonesia. "
+    "Dilarang memakai simbol markdown seperti *, #, <, atau >."
 )
 
 _LAST_FRED_CHECK_TS = 0.0
 _FRED_CHECK_INTERVAL_SEC = 1800.0
+_FF_CACHE = {"ts": 0.0, "events": []}
+_FF_CACHE_TTL_SEC = 300.0
 
 
 def _load_fred_key() -> str:
@@ -125,6 +132,7 @@ def _classify_news(title: str):
     has_geo = any(g in low for g in GEOPOLITICS_WORDS)
     has_policy = any(p in low for p in POLICY_REPORT_WORDS)
     has_cat = any(c in low for c in CATALYSTS)
+    has_standalone = any(s in low for s in STANDALONE_HIGH_IMPACT)
     is_live = any(p in low for p in VIP_PEOPLE) and any(e in low for e in LIVE_WORDS)
     is_nvda_vip = any(k in low for k in ("jensen huang", "jensen", "nvidia", "nvda")) and (
         has_cat or any(k in low for k in ("ceo", "chip", "ai", "china", "tariff", "ban", "deal", "revenue"))
@@ -134,12 +142,12 @@ def _classify_news(title: str):
         return True, "🎙️🚨 [TIER 1: LIVE VIP / KEYNOTE & PIDATO DARURAT]", True
     if is_nvda_vip:
         return True, "🟢⚡ [TIER 1/2: NVIDIA & JENSEN HUANG AI CATALYST]", False
-    if has_geo and (has_power or any(k in low for k in ("missile", "airstrike", "war", "hormuz", "nuclear", "sanction", "tariff", "opec"))):
+    if has_geo and (has_power or has_standalone):
         return True, "🌍🔥 [TIER 1: GEOPOLITIK, TARIF & ENERGI]", False
-    if has_policy and has_power:
+    if has_policy and (has_power or has_standalone):
         return True, "🏛️📊 [TIER 2/3: KEBIJAKAN BANK SENTRAL & LAPORAN MAKRO]", False
-    if has_power and has_cat:
-        return True, "🚨 [HIGH-IMPACT SUPERPOWER]", False
+    if has_standalone or (has_power and has_cat):
+        return True, "🚨 [HIGH-IMPACT MACRO & MARKET]", False
     return False, "", False
 
 
@@ -270,12 +278,50 @@ def check_fed_balance_sheet_liquidity(ai_router, send_telegram):
     send_telegram(msg)
 
 
+def _fetch_extra_rss_headlines(limit: int = 12) -> list:
+    extra_feeds = [
+        ("FinancialJuice", "https://www.financialjuice.com/feed.ashx?xy=rss"),
+        ("ForexLive", "https://www.forexlive.com/feed/news"),
+        ("FedPress", "https://www.federalreserve.gov/feeds/press_all.xml"),
+        ("CNBC_Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
+        ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines"),
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    }
+    out = []
+    for src_name, url in extra_feeds:
+        try:
+            r = requests.get(url, headers=headers, timeout=8)
+            if r.status_code != 200 or not r.text:
+                continue
+            titles = re.findall(r"<title><!\[CDATA\[(.*?)\]\]></title>|<title>(.*?)</title>", r.text, flags=re.DOTALL)
+            count = 0
+            for cdata_t, plain_t in titles:
+                t = (cdata_t or plain_t or "").strip()
+                if not t or len(t) < 18 or "financialjuice" in t.lower() or "forexlive" in t.lower() or "cnbc" in t.lower():
+                    continue
+                out.append({"source": src_name, "title": re.sub(r"\s+", " ", t)})
+                count += 1
+                if count >= 6:
+                    break
+        except Exception:
+            continue
+    return out[:limit]
+
+
 def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None):
-    if not hasattr(feeds, "fetch_realtime_breaking_news"):
-        return
-    items = feeds.fetch_realtime_breaking_news(limit=15) or []
+    items = []
+    if hasattr(feeds, "fetch_realtime_breaking_news"):
+        try:
+            items.extend(feeds.fetch_realtime_breaking_news(limit=15) or [])
+        except Exception as e:
+            print(f"[SUPER_RADAR_FEEDS_ERR] {e}")
+    items.extend(_fetch_extra_rss_headlines(limit=15))
+
     hits, live_hits = [], []
-    chosen_tag = "🚨 [HIGH-IMPACT SUPERPOWER]"
+    chosen_tag = "🚨 [HIGH-IMPACT MACRO & MARKET]"
 
     for it in items:
         title = (it.get("title") or "").strip()
@@ -293,7 +339,7 @@ def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None)
             live_hits.append((src, title))
         if "TIER 1" in cat_tag:
             chosen_tag = cat_tag
-        elif chosen_tag == "🚨 [HIGH-IMPACT SUPERPOWER]":
+        elif chosen_tag == "🚨 [HIGH-IMPACT MACRO & MARKET]":
             chosen_tag = cat_tag
 
     if not hits:
@@ -302,12 +348,12 @@ def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None)
     raw_lines = "\n".join(f"- {ct} [{s}] {t}" for ct, s, t in hits[:3])
     ai_note = _ai_brief(
         ai_router,
-        f"Berita kebijakan/geopolitik/AI penting baru saja rilis:\n{raw_lines}\n\n"
+        f"Berita kebijakan/geopolitik/ekonomi penting baru saja rilis:\n{raw_lines}\n\n"
         "Buat ringkasan analisis dengan format persis seperti ini:\n"
         "1. INTI KEBIJAKAN / KEJADIAN:\n"
         "Jelaskan maksud berita ini dalam 1-2 kalimat bahasa Indonesia yang padat.\n\n"
-        "2. SKOR ARAH SENTIMEN (-1.0 Dovish/Risk-On s/d +1.0 Hawkish/Risk-Off):\n"
-        "Tulis angka skor antara -1.00 sampai +1.00 beserta label (HAWKISH / DOVISH / RISK-ON AI / RISK-OFF) dan alasan kontekstualnya.\n\n"
+        "2. SKOR ARAH KEBIJAKAN (-1.0 Dovish s/d +1.0 Hawkish):\n"
+        "Tulis angka skor antara -1.00 sampai +1.00 beserta label (HAWKISH / DOVISH / NETRAL) dan alasan kontekstualnya.\n\n"
         "3. DAMPAK KE ASET UTAMA:\n"
         "- DXY (Dolar AS): [BULLISH / BEARISH / NETRAL] — Alasan singkat.\n"
         "- XAUUSD (Emas): [BULLISH / BEARISH / NETRAL] — Alasan singkat.\n"
@@ -330,16 +376,30 @@ def check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn=None)
     send_telegram(msg)
 
 
-def check_bintang3_calendar(ai_router, send_telegram):
+def _get_calendar_events_cached():
+    now_ts = time.time()
+    if _FF_CACHE["events"] and (now_ts - _FF_CACHE["ts"]) < _FF_CACHE_TTL_SEC:
+        return _FF_CACHE["events"]
     try:
         headers = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "application/json,text/plain,*/*",
         }
-        resp = requests.get(FF_URL, headers=headers, timeout=10)
+        resp = requests.get(FF_URL, headers=headers, timeout=12)
         resp.raise_for_status()
-        events = resp.json()
-    except Exception:
+        data = resp.json()
+        if isinstance(data, list) and data:
+            _FF_CACHE["events"] = data
+            _FF_CACHE["ts"] = now_ts
+            return data
+    except Exception as e:
+        print(f"[SUPER_RADAR_CALENDAR_WARN] {e}")
+    return _FF_CACHE["events"]
+
+
+def check_bintang3_calendar(ai_router, send_telegram):
+    events = _get_calendar_events_cached()
+    if not events:
         return
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -357,7 +417,7 @@ def check_bintang3_calendar(ai_router, send_telegram):
 
         is_emerg = any(
             k in title.lower()
-            for k in ("emergency", "fomc", "warsh", "trump", "rate decision", "speaks", "press conference")
+            for k in ("emergency", "fomc", "powell", "warsh", "trump", "rate decision", "speaks", "press conference")
         )
         if impact != "High" and not is_emerg:
             continue
@@ -365,7 +425,7 @@ def check_bintang3_calendar(ai_router, send_telegram):
             continue
 
         try:
-            ev_dt = datetime.datetime.fromisoformat(date_str).astimezone(
+            ev_dt = datetime.datetime.fromisoformat(date_str.replace("Z", "+00:00")).astimezone(
                 datetime.timezone.utc
             )
         except Exception:
@@ -374,7 +434,7 @@ def check_bintang3_calendar(ai_router, send_telegram):
         ev_wib = ev_dt.astimezone(WIB).strftime("%H:%M WIB")
         mins_diff = (ev_dt - now_utc).total_seconds() / 60.0
 
-        if 1.0 <= mins_diff <= 16.0:
+        if 1.0 <= mins_diff <= 20.0:
             pre_key = f"cal_pre_{ccy}_{title}_{date_str}"
             if not _already_sent(pre_key):
                 send_telegram(
@@ -384,7 +444,7 @@ def check_bintang3_calendar(ai_router, send_telegram):
                     "• Mode Siaga: Tahan entry baru sampai angka aktual/pernyataan rilis agar terhindar dari sweep."
                 )
 
-        if actual and actual not in ("-", "None", "null") and -20.0 <= mins_diff <= 5.0:
+        if actual and actual not in ("-", "None", "null") and -45.0 <= mins_diff <= 5.0:
             act_key = f"cal_act_{ccy}_{title}_{date_str}_{actual}"
             if not _already_sent(act_key):
                 ai_note = _ai_brief(
@@ -409,15 +469,7 @@ def check_bintang3_calendar(ai_router, send_telegram):
 
 def run_super_macro_radar_loop(feeds, ai_router, send_telegram, start_speech_fn=None):
     _init_db()
-    try:
-        for it in (feeds.fetch_realtime_breaking_news(limit=12) or []):
-            t = (it.get("title") or "").strip()
-            if t:
-                d = hashlib.sha256(" ".join(t.lower().split()).encode()).hexdigest()
-                _already_sent("news_" + d)
-    except Exception:
-        pass
-
+    print("[SUPER_RADAR] Loop radar berita otomatis & kalender Bintang 3 aktif (interval 45s).")
     while True:
         try:
             check_superpower_news(feeds, ai_router, send_telegram, start_speech_fn)
