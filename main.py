@@ -1411,6 +1411,7 @@ def build_enriched_chat_query(user_text: str) -> str:
             "fomc_nfp_history_to_realtime": fomc_hist,
             "usd_news_blackout": {"active": blackout, "events": active_ev},
             "latest_breaking_headlines": headlines,
+            "fed_net_liquidity_h41": (super_macro_radar.get_fed_net_liquidity_snapshot() if hasattr(super_macro_radar, "get_fed_net_liquidity_snapshot") else {}),
             "oanda_tradexyz_gold_fusion": __import__("oanda_tradexyz_fusion").get_fused_oanda_tradexyz_gold(),
             "latest_scanner_summary": LATEST_CONTEXT_CACHE.get("summary", "")[:4500],
             "whitehouse_headlines": ExternalIntelHub().fetch_whitehouse_headlines(limit=3) if ExternalIntelHub else [],
@@ -2053,6 +2054,7 @@ def telegram_polling_loop():
                         "• /report atau /cek — Tampilkan laporan lengkap M1-1MON + 8 Pilar sekarang\n"
                         "• /saldo — Cek saldo Binance Futures & kuota entry sesi\n"
                         "• /status_api — Cek status & latensi semua API + Model AI\n"
+                        "• /likuiditas — Cek Fed Net Liquidity H.4.1 (WALCL - TGA - RRP) & US 10Y Real Yield\n"
                         "• /news — Rangkuman breaking news terbaru\n"
                         "• /audit — Audit Win Rate & R sinyal yang disetujui\n"
                         "• /jurnal — Lihat jurnal & evaluasi performa\n"
@@ -2080,6 +2082,33 @@ def telegram_polling_loop():
                     )
                 elif low == "/status_api":
                     threading.Thread(target=handle_status_api, daemon=True).start()
+                elif low in ("/likuiditas", "/liquidity", "/fedliq"):
+                    send_telegram("⏳ Menarik data resmi neraca The Fed H.4.1 (WALCL, TGA, RRP) & US 10Y Real Yield (DFII10)...")
+                    def _run_liq_cmd():
+                        try:
+                            snap = super_macro_radar.get_fed_net_liquidity_snapshot()
+                            if snap.get("status") != "OK":
+                                send_telegram(f"⚠️ Gagal memuat data likuiditas FRED: {snap.get('status')}")
+                                return
+                            d_b = snap["delta_net_liquidity_b"]
+                            sign = "+" if d_b >= 0 else ""
+                            ry = f"{snap['dfii10_real_yield_pct']}% ({snap['dfii10_date']})" if snap.get("dfii10_real_yield_pct") is not None else "N/A"
+                            regime_clean = str(snap["regime"]).replace(">", "→").replace("<", "←")
+                            now_wib = datetime.datetime.now(WIB).strftime("%H:%M WIB")
+                            msg = (
+                                f"🏦 LIQUIDITY & NERACA THE FED H.4.1 ({now_wib})\n"
+                                f"• Tanggal Laporan Neraca: {snap['as_of_date']}\n"
+                                f"• Fed Net Liquidity: ${snap['fed_net_liquidity_b']:,.2f} Miliar ({sign}{d_b:,.2f}B vs rilis sebelumnya)\n"
+                                f"• Total Aset Fed (WALCL): ${snap['walcl_b']:,.2f} Miliar\n"
+                                f"• Kas Depkeu AS (TGA): ${snap['tga_b']:,.2f} Miliar\n"
+                                f"• Overnight Reverse Repo (RRP): ${snap['rrp_b']:,.2f} Miliar\n"
+                                f"• US 10Y Real Yield (DFII10): {ry}\n"
+                                f"• Rezim Likuiditas: {regime_clean}"
+                            )
+                            send_telegram(msg)
+                        except Exception as _le:
+                            send_telegram(f"⚠️ Error cek likuiditas: {str(_le)[:120]}")
+                    threading.Thread(target=_run_liq_cmd, daemon=True).start()
                 elif low in ("/etf", "/whale"):
                     if crypto_etf_whale_intel is None:
                         send_telegram("Modul crypto_etf_whale_intel belum aktif.")
