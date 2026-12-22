@@ -100,6 +100,7 @@ def fetch_oanda_xauusd_tv() -> Dict[str, Any]:
                 "bid": round(xau["bid"], 3),
                 "ask": round(xau["ask"], 3),
                 "spread": round(max(0.0, xau["ask"] - xau["bid"]), 3),
+                "spread_is_live": True,
                 "open": round(xau["open"], 2),
                 "high": round(xau["high"], 2),
                 "low": round(xau["low"], 2),
@@ -134,6 +135,7 @@ def fetch_oanda_xauusd_tv() -> Dict[str, Any]:
                     "bid": round(px - 0.08, 3),
                     "ask": round(px + 0.08, 3),
                     "spread": 0.16,
+                    "spread_is_live": False,
                 }
         except Exception:
             pass
@@ -199,14 +201,25 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
     ob_imb = float(of.get("orderbook_bid_ask_imbalance_pct", 0.0))
     ema20 = float(oanda.get("ema20") or oanda_px)
     ema50 = float(oanda.get("ema50") or oanda_px)
+    ema200 = float(oanda.get("ema200") or 0.0)
     adx = float(oanda.get("adx_14") or 0.0)
 
-    # Sintesis Bias Gabungan (Chart OANDA + Orderflow tradeXYZ)
+    # Sintesis Bias Gabungan (Chart OANDA EMA20/50/200 + Orderflow tradeXYZ)
     bull_pts, bear_pts = 0, 0
-    if oanda_px > ema20 > ema50:
-        bull_pts += 2
-    elif oanda_px < ema20 < ema50:
-        bear_pts += 2
+    if ema200 > 0.0:
+        if oanda_px > ema20 > ema50 > ema200:
+            bull_pts += 2
+        elif oanda_px < ema20 < ema50 < ema200:
+            bear_pts += 2
+        elif oanda_px > ema200:
+            bull_pts += 1
+        elif oanda_px < ema200:
+            bear_pts += 1
+    else:
+        if oanda_px > ema20 > ema50:
+            bull_pts += 2
+        elif oanda_px < ema20 < ema50:
+            bear_pts += 2
     if net_delta > 3000 or ob_imb > 12:
         bull_pts += 1
     elif net_delta < -3000 or ob_imb < -12:

@@ -956,6 +956,123 @@ def format_asset_report(
 # =============================================================================
 # PIPELINE UTAMA LAPORAN 24/7 DENGAN SILENT GATE (di bawah 75) & KUOTA SESI
 # =============================================================================
+def _build_live_antimanip_kwargs(sym_name: str) -> dict:
+    kw = {}
+    sym_u = (sym_name or "").upper()
+    if ("XAU" not in sym_u) and ("GOLD" not in sym_u):
+        return kw
+    try:
+        from oanda_tradexyz_fusion import get_fused_oanda_tradexyz_gold
+        fz = get_fused_oanda_tradexyz_gold() or {}
+        oa = fz.get("oanda_xauusd") or {}
+        sp_raw = oa.get("spread")
+        if oa.get("spread_is_live", False) and sp_raw is not None:
+            sp_val = float(sp_raw)
+            if sp_val > 0.0:
+                kw["spread_points"] = round(sp_val * 100.0, 2)
+        if fz.get("basis_oanda_minus_tradexyz") is not None:
+            kw["basis_usd"] = float(fz.get("basis_oanda_minus_tradexyz"))
+    except Exception:
+        pass
+    return kw
+
+def _format_antimanip_gold_panel() -> str:
+    try:
+        from sniper_antimanip_gate import (
+            evaluate_antimanip_combo,
+        )
+
+        kw = _build_live_antimanip_kwargs("XAUUSD")
+        res = evaluate_antimanip_combo("XAUUSD", **kw) or {}
+        ok = bool(res.get("gate_passed", False))
+        badge = "PASS" if ok else "WAIT / BLOCKED"
+        kz = res.get("killzone") or {}
+        sg = res.get("spread_basis_guard") or {}
+        smt = res.get("smt_divergence") or {}
+        m5 = res.get("cvd_valid_close") or {}
+        m1 = res.get("m1_micro") or {}
+        ema = res.get("ema_21_50_200") or {}
+        vp = res.get("vpvr_proxy") or {}
+        l2 = res.get("hl_orderflow_l2") or {}
+        wl = l2.get("calibrated_fbs_walls") or {}
+        rs = res.get("block_reasons") or []
+
+        def _f(v, d=2):
+            try:
+                return f"{float(v):.{d}f}"
+            except Exception:
+                return "-"
+
+        def _c(v):
+            t = str(v if v not in (None, "") else "-")
+            return t.replace("_", " ")
+
+        sp = sg.get("spread_points")
+        bs = sg.get("basis_usd")
+        sp_t = f"{_f(sp, 1)} pts" if sp is not None else "MISSING"
+        bs_t = f"{_f(bs, 2)} USD" if bs is not None else "MISSING"
+        rs_t = ", ".join(_c(x) for x in rs) if rs else "NONE"
+        low_s = l2.get("tape_low_sample")
+        tn = "low sample" if low_s else "active"
+        tu = _f(l2.get("tape_last10_notional_usd"), 0)
+        bn = int(res.get("combo_bonus_score") or 0)
+        e21 = _f(ema.get("ema21"))
+        e50 = _f(ema.get("ema50"))
+        e200 = _f(ema.get("ema200"))
+        eb = _c(ema.get("bias"))
+        poc = _f(vp.get("poc"))
+        vah = _f(vp.get("vah"))
+        val = _f(vp.get("val"))
+        lvn = _f(vp.get("nearest_lvn"))
+        vloc = _c(vp.get("location"))
+        m5d = _c(m5.get("close_dir"))
+        m5b = _f(m5.get("body_ratio"))
+        m5v = bool(m5.get("valid_close"))
+        cvd = _c(m5.get("cvd_div"))
+        ocl5 = _c(res.get("ocl_pattern"))
+        m1d = _c(m1.get("close_dir"))
+        m1b = _f(m1.get("body_ratio"))
+        ocl1 = _c(m1.get("ocl_pattern"))
+        m1a = _f(m1.get("bar_age_sec"), 0)
+        smts = _c(smt.get("smt_signal"))
+        bfbs = _f(wl.get("bid_wall_fbs"))
+        afbs = _f(wl.get("ask_wall_fbs"))
+        ob = l2.get("l2_orderbook") or {}
+        iv = ob.get("ob_imbalance_pct_20")
+        if iv is None:
+            iv = l2.get("ob_imbalance_pct_20")
+        imb = _f(iv, 1)
+        wv = ob.get("wall_bias") or l2.get("wall_bias")
+        wb = _c(wv)
+        l2s = _c(l2.get("combined_signal"))
+        rt = (l2.get("recent_trades") or {}).get("rolling_tape") or {}
+        rtc = rt.get("count") or 0
+        rtd = _f(rt.get("net_delta_usd"), 0)
+        rtb = _c(rt.get("bias"))
+        sh = "\U0001f6e1\ufe0f"
+        lines = [
+            f"{sh} GATE ANTI-MANIP GOLD (3B): {badge} | +{bn}",
+            f"- Killzone: {_c(kz.get('session'))} ({kz.get('time_wib', '-')})",
+            f"- Alasan Tahan: {rs_t}",
+            f"- Spread (OANDA proxy): {sp_t} | Basis: {bs_t}",
+            "- Wajib cek spread asli FBS manual sebelum entry!",
+            f"- EMA M5 21/50/200: {e21}/{e50}/{e200} ({eb})",
+            f"- VPVR 24j: POC {poc} | VAH {vah} | VAL {val}",
+            f"  LVN terdekat: {lvn} ({vloc})",
+            f"- M5: {m5d} body={m5b} valid={m5v} | CVD: {cvd}",
+            f"  OCL M5: {ocl5}",
+            f"- M1: {m1d} body={m1b} OCL={ocl1} age={m1a}s",
+            f"- SMT M15 (Gold vs Silver): {smts}",
+            f"- L2 FBS: Bid {bfbs} | Ask {afbs} | Imb {imb}% ({wb})",
+            f"  L2 Sig: {l2s}",
+            f"  Tape last10: ${tu} ({tn})",
+            f"  RollTape n={rtc}: {rtd} USD ({rtb})",
+        ]
+        return chr(10).join(lines)
+    except Exception as exc:
+        return f"GATE ANTI-MANIP GOLD (3B) ERR: {str(exc)[:80]}"
+
+
 def build_and_send_institutional_report(trigger: str = "Scheduled"):
     is_auto_scan = any(k in trigger.lower() for k in ("auto", "scheduled"))
 
@@ -1015,9 +1132,12 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
             f"• Arah Condong Sebelum Rilis: {_bias.get('arah_condong_sebelum_rilis', '-')}"
         )
 
-    # Pada mode manual (/report atau /cek), langsung kirim Master Confirmation
+    # Pada mode manual (/report atau /cek), langsung kirim Master Confirmation + Kartu Gate Fase 3B
     if not is_auto_scan:
         send_telegram(master_msg)
+        _am_panel = _format_antimanip_gold_panel()
+        if _am_panel:
+            send_telegram(_am_panel)
 
     bias_xau, bias_btc, bias_notes = _compute_calibrated_macro_biases(
         intel=intel,
@@ -1174,7 +1294,8 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                 core_quota_ok, core_quota_msg = True, "Kuota Core OK"
 
             if core_quota_ok:
-                res = exec_engine.execute_horizon_setup(sym, chosen_h_code, chosen_st)
+                _am_kw_auto = _build_live_antimanip_kwargs(sym)
+                res = exec_engine.execute_horizon_setup(sym, chosen_h_code, chosen_st, **_am_kw_auto)
                 update_setup_status(setup_id, f"AUTO_EXECUTED_{chosen_h_code}")
                 record_sop_session_entry(sym, chosen_h_code)
                 auto_executed_now = True
@@ -1601,10 +1722,17 @@ def process_callback_query(cb: dict):
         horizon_key_map = {
             "SCALP": "SESI / SCALP (M1-M5-M15)",
             "INTRADAY": "INTRADAY (M1-M5-M15-M30-H1-H4)",
-            "SWING": "SWING / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)",
+            "SWING": "SWING (M1-M5-M15-M30-H1-H4-D1-W1)",
+            "HOLD": "HOLD / POSITION (M1-M5-M15-M30-H1-H4-D1-W1-1MON)",
         }
         chosen_key = horizon_key_map.get(horizon_code, "")
         chosen_setup = setups.get(chosen_key)
+        if not chosen_setup:
+            for _k, _v in setups.items():
+                if horizon_code in str(_k).upper():
+                    chosen_key = _k
+                    chosen_setup = _v
+                    break
         if not chosen_setup:
             send_telegram(f"⚠️ Horizon {horizon_code} pada Setup #{sid} kosong.")
             return
@@ -1616,7 +1744,8 @@ def process_callback_query(cb: dict):
             return
 
         try:
-            res = exec_engine.execute_horizon_setup(record["symbol"], horizon_code, chosen_setup)
+            _am_kw_man = _build_live_antimanip_kwargs(record["symbol"])
+            res = exec_engine.execute_horizon_setup(record["symbol"], horizon_code, chosen_setup, **_am_kw_man)
         except Exception as exec_err:
             send_telegram(f"❌ GAGAL EKSEKUSI {horizon_code} — {record['symbol']} (Setup #{sid}):\n{exec_err}")
             return
@@ -2236,10 +2365,11 @@ def _fetch_passed_events_web_actuals(passed_rows: list, now_wib) -> str:
                         _ti = str(_o_it.get("title") or "").strip()
                         _sn = str(_o_it.get("snippet") or "").strip()
                         _comb = f"{_ti} — {_sn[:220]}"
-                        _m_tok = _re.search(r"(?:actual|came in at|at|rose to|fell to|unchanged at|steady at|printed at|was)\s*[:\-]?\s*([+-]?\d+(?:\.\d+)?%?(?:\s*[BMKT])?)", _comb, flags=_re.I)
+                        _is_opinion = bool(_re.search(r"\b(sees|chance|expects?|forecast|projection|outlook)\b", _comb, flags=_re.I))
+                        _m_tok = _re.search(r"(?:actual|came in at|rose to|fell to|unchanged at|steady at|printed at|was)\s*[:\-]?\s*([+-]?\d[\d,]*(?:\.\d+)?\s*(?:%|B|T|K|bn)?)", _comb, flags=_re.I)
                         if not _m_tok:
-                            _m_tok = _re.search(r"([+-]?\d+(?:\.\d+)?\s*(?:%|B|T|K|bn))", _comb, flags=_re.I)
-                        if _m_tok:
+                            _m_tok = _re.search(r"([+-]?\d[\d,]*(?:\.\d+)?\s*(?:%|B|T|K|bn))", _comb, flags=_re.I)
+                        if _m_tok and not _is_opinion:
                             _val_s = _re.sub(r"\s+", "", _m_tok.group(1))
                             _hits.append(f"- [SERPER:{_cc}] {_tt} {_comb} => [{_val_s}]")
                     return _hits
@@ -2338,10 +2468,13 @@ def _fetch_passed_events_web_actuals(passed_rows: list, now_wib) -> str:
 
     extracted_nums = []
     for _sn in snippets[:45]:
-        _m_vals = _re.findall(r"(?:actual|reported|came in at|rises?|falls?|rose|fell|at|vs\.?\s*exp\.?)\s*[:\s]*([+-]?\d+(?:\.\d+)?%?(?:\s*[BMKT])?)", _sn, flags=_re.IGNORECASE)
+        if _re.search(r"\b(sees|chance|expects?|forecast|projection|outlook)\b", _sn, flags=_re.IGNORECASE):
+            continue
+        _m_vals = _re.findall(r"(?:actual|reported|came in at|rises?|falls?|rose|fell|vs\.?\s*exp\.?)" r"\s*[:\s]*([+-]?\d[\d,]*(?:\.\d+)?\s*(?:%|B|T|K|bn|million|billion)?)", _sn, flags=_re.IGNORECASE)
         _tok_extra = _extract_metric_token(_sn)
-        _vals_all = list(dict.fromkeys([v.strip() for v in _m_vals if v.strip()] + ([_tok_extra] if _tok_extra else [])))
+        _vals_all = list(dict.fromkeys([_re.sub(r"\s+", "", v.strip()) for v in _m_vals if v.strip()] + ([_tok_extra] if _tok_extra else [])))
         if _vals_all:
+            _joined_vals = ", ".join(_vals_all[:4])
             extracted_nums.append(f"{_sn[:110]} => [{", ".join(_vals_all[:4])}]")
     api_hdr = ("[API_KALENDER_TERSTRUKTUR]:\n" + "\n".join(api_struct_lines[:40]) + "\n\n") if api_struct_lines else ""
     prefix_txt = ("[ANGKA_AKTUAL_TEREKSTRAK]:\n" + "\n".join(f"- {x}" for x in extracted_nums[:15]) + "\n\n") if extracted_nums else ""
@@ -2352,11 +2485,11 @@ def _fetch_passed_events_web_actuals(passed_rows: list, now_wib) -> str:
         except Exception:
             pass
         try:
-            _led_p = f"/tmp/agentlang_actuals_ledger_{now_wib.strftime("%Y%m%d")}.json"
+            _led_p = f"/tmp/agentlang_actuals_ledger_{now_wib.strftime('%Y%m%d')}.json"
             _led = {}
             if _o.path.exists(_led_p):
                 _led = _j.loads(open(_led_p, "r", encoding="utf-8").read()) or {}
-            _econ_keys = ("actual", "forecast", "previous", "cpi", "ppi", "pmi", "retail sales", "industrial production", "capacity utilization", "inventories", "eia", "gdp", "nfp", "unemployment", "rate", "trade balance", "orders", "sentiment", "account")
+            _econ_keys = ("actual", "forecast", "previous", "cpi", "ppi", "pmi", "retail sales", "industrial production", "capacity utilization", "inventories", "eia", "gdp", "nfp", "unemployment", "rate", "trade balance", "orders", "sentiment", "account", "ifo", "zew", "claims", "boj", "boe", "ecb")
             for _ln in (api_struct_lines + extracted_nums):
                 _s_ln = str(_ln or "").strip()
                 if _s_ln and any(k in _s_ln.lower() for k in _econ_keys):
@@ -2607,9 +2740,20 @@ def _fetch_precision_calendar_13() -> str:
                     if _sc > _best_score:
                         _best_score = _sc
                         _best_val = _val_clean
-                if _best_val and _best_score >= 2:
+                if _best_val and _best_score >= 1:
                     _hit_val = _best_val
-            if _hit_val:
+            _fxs_val = ""
+            try:
+                from actuals_direct_fetcher import lookup_direct_actual
+                _ld_ref = locals().get("_led_d") if isinstance(locals().get("_led_d"), dict) else {}
+                _fxs_val = lookup_direct_actual(ccy, title, fct, prv, ymd, _ld_ref)
+            except Exception:
+                pass
+            if _fxs_val:
+                _hit_val = _fxs_val
+                act_disp = f"{_hit_val} (FXStreet)"
+                released_direct.append(f"{ccy} {stars} {title} (Act: {_hit_val} vs Fct: {fct}, Prev: {prv})")
+            elif _hit_val:
                 act_disp = f"{_hit_val} (Ekstrak web)"
                 released_direct.append(f"{ccy} {stars} {title} (Act: {_hit_val} vs Fct: {fct}, Prev: {prv})")
             else:
@@ -2638,8 +2782,7 @@ def _is_valid_actual_match(ccy: str, title: str, led_src: str, val_str: str) -> 
     if not v or v in ("-", "n/a", "none"):
         return False
     bad_terms = (
-        "exp.", " vs. ", "to rise to", "set to", "market analysis",
-        "unemployment", "rise to", "by mid 2027", "forecast"
+        "set to", "market analysis", "by mid 2027", "sees ", "chance of"
     )
     if any(b in s for b in bad_terms) and "actual" not in s:
         return False
@@ -2934,6 +3077,8 @@ def telegram_polling_loop():
                         threading.Thread(target=lambda: send_telegram(cftc_cot_gold.format_cot_report(cftc_cot_gold.fetch_cftc_gold_cot(force_refresh=True))), daemon=True).start()
                 elif low == "/news":
                     threading.Thread(target=handle_breaking_news, daemon=True).start()
+                elif low in ("/kalender", "/calendar") or low.startswith("/kalender@") or low.startswith("/calendar@"):
+                    threading.Thread(target=_handle_kalender_report, args=(text,), daemon=True).start()
                 elif low.startswith("/pantau_pidato"):
                     arg = text[len("/pantau_pidato") :].strip()
                     if not arg:
@@ -3065,85 +3210,7 @@ def telegram_polling_loop():
                                 re.search(r"\b(setup|entry|sinyal|signal|xau|xauusd|gold|emas|btc|btcusdt|bitcoin|eth|sol|buy|sell|long|short|tp|sl)\b", _q_cal_low)
                             )
                             if _is_cal_only:
-                                _cal_data = _fetch_precision_calendar_13()
-                                _now_lbl = datetime.datetime.now(WIB).strftime("%d %b %Y %H:%M WIB")
-                                _ev_lines = []
-                                _released_items = []
-                                _next_up = ""
-                                for _ln in _cal_data.splitlines():
-                                    if _ln.startswith("- ["):
-                                        _clean_ln = _ln.replace("Belum terindeks web (bias makro belum terkonfirmasi; harga live & gate aktif)", "Belum terkonfirmasi")
-                                        _clean_ln = _clean_ln.replace("Belum rilis (Jadwal mendatang)", "Belum rilis")
-                                        _ev_lines.append(_clean_ln)
-                                    elif _ln.startswith("[DATA_KALENDER_SUDAH_RILIS_LANGSUNG]:"):
-                                        _raw_rel = _ln.split(":", 1)[1].strip()
-                                        if _raw_rel:
-                                            _released_items = [x.strip() for x in _raw_rel.split(";") if x.strip()]
-                                    elif _ln.startswith("[JADWAL_MENDATANG_TERDEKAT]:"):
-                                        _next_up = _ln.split(":", 1)[1].strip()
-
-                                def _num_f(s_val):
-                                    cleaned = str(s_val or "").replace(",", "")
-                                    m_n = re.search(r"[+-]?\d+(?:\.\d+)?", cleaned)
-                                    return float(m_n.group(0)) if m_n else None
-
-                                _usd_score = 0.0
-                                _rel_notes = []
-                                for _ri in _released_items:
-                                    m_p = re.match(r"^([A-Z]{3})\s+(⭐+)\s+(.+?)\s+\(Act:\s*([^,]+?)\s+vs\s+Fct:\s*([^,]+?),\s*Prev:\s*([^\)]+)\)", _ri)
-                                    if m_p:
-                                        _c, _st, _tt, _ac, _fc, _pr = m_p.groups()
-                                        _w = 3.0 if len(_st) >= 3 else (2.0 if len(_st) == 2 else 1.0)
-                                        _va = _num_f(_ac)
-                                        _vf = _num_f(_fc) if _fc != "-" else _num_f(_pr)
-                                        if _va is not None and _vf is not None and _va != _vf:
-                                            _diff = 1.0 if _va > _vf else -1.0
-                                            if _c == "USD":
-                                                _usd_score += _diff * _w
-                                            elif _c in ("EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF"):
-                                                _usd_score -= _diff * _w * 0.6
-                                        _rel_notes.append(f"{_c} {_tt}: {_ac} (Fct {_fc})")
-
-                                if _rel_notes:
-                                    _sum_txt = "Rilis terkonfirmasi: " + "; ".join(_rel_notes[:4]) + "."
-                                    if _usd_score > 0.5:
-                                        _dxy_b = "BULLISH (Data rilis mendukung penguatan USD)"
-                                        _xau_b = "BEARISH (Tertekan penguatan DXY pasca-rilis)"
-                                        _btc_b = "BEARISH / KONSOLIDASI (Likuiditas dolar menguat)"
-                                    elif _usd_score < -0.5:
-                                        _dxy_b = "BEARISH (Data rilis menekan USD / mendukung mata uang lawan)"
-                                        _xau_b = "BULLISH (Didukung pelemahan DXY pasca-rilis)"
-                                        _btc_b = "BULLISH (Sentimen likuiditas lebih longgar)"
-                                    else:
-                                        _dxy_b = "NETRAL (Hasil rilis berimbang / sesuai ekspektasi)"
-                                        _xau_b = "NETRAL (Menunggu katalis lanjutan)"
-                                        _btc_b = "NETRAL (Mengikuti pergerakan likuiditas dolar)"
-                                else:
-                                    _sum_txt = (
-                                        "MENUNGGU RILIS AKTUAL — Belum ada angka Actual terkonfirmasi dari rilis hari ini "
-                                        "(bias makro belum terkonfirmasi; harga live & gate eksekusi tetap memakai data pasar aktual)."
-                                        + (f" Jadwal terdekat: {_next_up}." if _next_up else "")
-                                    )
-                                    _up_hint = f" — pantau ekspektasi {_next_up}" if _next_up else ""
-                                    _dxy_b = f"NETRAL (Menunggu rilis aktual; bias makro belum terkonfirmasi{_up_hint})"
-                                    _xau_b = f"NETRAL (Konsolidasi; sensitif rilis aktual & pergerakan DXY{_up_hint})"
-                                    _btc_b = f"NETRAL (Mengikuti likuiditas USD/risiko; menunggu katalis aktual{_up_hint})"
-
-                                _body_ev = "\n".join(_ev_lines[:34]) if _ev_lines else "Tidak ada jadwal tercatat hari ini."
-                                _cal_txt = (
-                                    f"📅 KALENDER EKONOMI ({_now_lbl}):\n\n"
-                                    f"{_body_ev}\n\n"
-                                    "📊 KESIMPULAN ARAH DARI KALENDER YANG SUDAH RILIS:\n"
-                                    f"• Rangkuman Hasil: {_sum_txt}\n"
-                                    f"• DXY - {_dxy_b}\n"
-                                    f"• XAUUSD - {_xau_b}\n"
-                                    f"• BTCUSDT - {_btc_b}"
-                                )
-                                _cal_eng = "Deterministic Macro Feed"
-                                if "CHAT_HISTORY" in globals():
-                                    CHAT_HISTORY.append({"role": "User", "text": str(q)})
-                                    CHAT_HISTORY.append({"role": "AgentLang", "text": str(_cal_txt)[:1200]})
-                                send_telegram(f"{_cal_txt}\n\n[AgentLang | {_cal_eng}]")
+                                _handle_kalender_report(q)
                                 return
                             q_clean = str(q or "").strip()
                             if not q_clean:
@@ -3324,6 +3391,612 @@ def drain_telegram_updates_briefly(duration_sec: int = 25):
         except Exception:
             pass
         time.sleep(1)
+
+
+
+def _handle_kalender_report(q="/kalender"):
+    """Kalender ekonomi FULL (Merge FXStreet + ForexFactory + cal_hub), urut WIB, auto-split Telegram, + skenario IF/THEN."""
+    try:
+        _now_wib = datetime.datetime.now(WIB)
+        _now_lbl = _now_wib.strftime("%d %b %Y | %H:%M WIB")
+        _today_ymd = _now_wib.strftime("%Y-%m-%d")
+        _tmr_dt = _now_wib + datetime.timedelta(days=1)
+        _tmr_ymd = _tmr_dt.strftime("%Y-%m-%d")
+        _today_lbl = _now_wib.strftime("%d %b")
+        _tmr_lbl = _tmr_dt.strftime("%d %b")
+        _ccy_set = {"USD", "CNY", "EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF", "SGD", "HKD", "SEK", "NOK", "RUB"}
+        _major_non_usd = {"EUR", "GBP", "JPY", "CAD", "AUD", "NZD", "CHF"}
+
+        def _num_f(s_val):
+            _c = str(s_val or "").replace(",", "")
+            _m = re.search(r"[+-]?\d+(?:\.\d+)?", _c)
+            return float(_m.group(0)) if _m else None
+
+        def _clean_v(val):
+            if val is None:
+                return ""
+            _v = str(val).strip()
+            _vl = _v.lower()
+            if not _v or _v == "-" or _vl in ("none", "null", "nan", "n/a"):
+                return ""
+            if _vl.startswith("belum rilis") or _vl.startswith("belum terindeks"):
+                return ""
+            return _v
+
+        def _stars_n(imp_val):
+            if isinstance(imp_val, int):
+                return max(1, min(3, imp_val))
+            _s = str(imp_val or "").strip()
+            if "⭐" in _s:
+                return max(1, min(3, _s.count("⭐")))
+            _u = _s.upper()
+            if "HIGH" in _u or _u == "3":
+                return 3
+            if "MED" in _u or _u == "2":
+                return 2
+            return 1
+
+        def _period_tag(title_s):
+            _tl = str(title_s or "").lower()
+            if "ytd" in _tl or "ytd/y" in _tl:
+                return "ytd"
+            if re.search(r"\b(q/q|qoq)\b", _tl):
+                return "qoq"
+            if re.search(r"\b(y/y|yoy)\b", _tl):
+                return "yoy"
+            if re.search(r"\b(m/m|mom)\b", _tl):
+                return "mom"
+            if re.search(r"\b(w/w|wow)\b", _tl):
+                return "wow"
+            return ""
+
+        def _canon_topic(ccy_s, title_s):
+            _tl = str(title_s or "").lower()
+            _per = _period_tag(_tl)
+            if ccy_s == "USD" and "gross domestic product" in _tl and "annualized" in _tl and not _per:
+                _per = "qoq"
+            if "gross domestic product" in _tl or re.search(r"\bgdp\b", _tl):
+                if "price index" in _tl:
+                    return "gdp_price", _per
+                return "gdp", _per
+            if "personal consumption expenditures" in _tl or re.search(r"\bpce\b", _tl):
+                _is_c = "core" in _tl
+                _is_pi = "price index" in _tl
+                return f"{'core_' if _is_c else ''}pce{'_pi' if _is_pi else ''}", _per
+            if "boj core cpi" in _tl:
+                return "boj_core_cpi", _per
+            if "consumer price index" in _tl or re.search(r"\bcpi\b", _tl):
+                return ("core_cpi" if "core" in _tl else "cpi"), _per
+            if "producer price index" in _tl or re.search(r"\bppi\b", _tl):
+                return ("core_ppi" if "core" in _tl else "ppi"), _per
+            if "new housing price index" in _tl or re.search(r"\bnhpi\b", _tl):
+                return "nhpi", _per
+            if "foreign direct investment" in _tl or re.search(r"\bfdi\b", _tl):
+                return "fdi", _per
+            if "current account" in _tl:
+                return "current_acc", _per
+            if "public sector net borrowing" in _tl:
+                return "psnb", _per
+            if "business investment" in _tl:
+                return "bus_inv", _per
+            if "meeting minutes" in _tl or "policy minutes" in _tl:
+                return "minutes", ""
+            if "durable goods" in _tl:
+                if "ex defense" in _tl:
+                    return "durable_ex_def", _per
+                if "ex transportation" in _tl or "core durable" in _tl:
+                    return "durable_ex_trans", _per
+                if "nondefense" in _tl or "capital goods" in _tl:
+                    return "durable_cap", _per
+                return "durable", _per
+            if "personal income" in _tl:
+                return "pers_income", _per
+            if "personal spending" in _tl:
+                return "pers_spending", _per
+            if "richmond" in _tl and "manufactur" in _tl:
+                return "richmond_mfg", ""
+            if "cb consumer confidence" in _tl:
+                return "cb_conf", ""
+            if "cb leading index" in _tl:
+                return "cb_leading", _per
+            if "adp" in _tl and "employ" in _tl:
+                return "adp_weekly", ""
+            if "new home sales" in _tl:
+                return "new_home_sales", _per
+            if "ubs economic expectations" in _tl:
+                return "ubs_exp", ""
+            if "trade balance" in _tl:
+                return "trade_balance", ""
+            if "initial jobless" in _tl:
+                return "init_jobless_4w" if "4-week" in _tl else "init_jobless", ""
+            if "continuing jobless" in _tl:
+                return "cont_jobless", ""
+            if "crude oil" in _tl and ("stock" in _tl or "inventor" in _tl):
+                return "crude_oil_stock", ""
+            if "api weekly statistical" in _tl:
+                return "api_bulletin", ""
+            if "redbook" in _tl:
+                return "redbook", _per
+            if "mba mortgage" in _tl:
+                return "mba_mortgage", ""
+            if "westpac consumer" in _tl:
+                return "westpac_conf", ""
+            if "roy morgan" in _tl or ("anz" in _tl and "consumer" in _tl):
+                return "anz_conf", ""
+            if "52-week bill" in _tl:
+                return "us_52w_bill", ""
+            if "5-year tips" in _tl:
+                return "us_5y_tips", ""
+            _base = re.sub(r"\([^)]*\)", " ", _tl)
+            _base = re.sub(r"\b(q/q|m/m|y/y|ytd/y|qoq|mom|yoy|ytd|final|prelim|flash|revised|total|sa|nsa)\b", " ", _base)
+            _base = re.sub(r"[^a-z0-9]+", " ", _base).strip()
+            return _base[:40], _per
+
+        def _polarity(title_s):
+            _tl = str(title_s or "").lower()
+            if any(k in _tl for k in ("cftc", "crude oil", "oil stock", "oil inventor", "bill auction", "tips auction", "bond auction", "note auction")):
+                return 0
+            if any(k in _tl for k in ("jobless", "unemployment", "net borrowing", "deficit", "claims")):
+                return -1
+            if any(k in _tl for k in ("cpi", "pce", "ppi", "inflation", "price index")):
+                return 2  # inflasi (tinggi -> hawkish / USD↑)
+            return 1
+
+        _merged = {}
+        _minor_hidden = 0
+
+        def _upsert_event(ymd, hm, ccy, title, stars_n, act, fct, prv, is_speech, is_tent, source):
+            if ymd not in (_today_ymd, _tmr_ymd) or ccy not in _ccy_set or not title:
+                return
+            _topic, _per = _canon_topic(ccy, title)
+            _hm_norm = hm if re.match(r"^\d{2}:\d{2}$", str(hm or "")) else "TENT"
+            def _norm_cmp_val(v_str):
+                return re.sub(r"\s+", "", str(v_str or "")).upper()
+
+            def _same_release_vals(cur_e, nf, np_):
+                _cf = _norm_cmp_val(cur_e.get("fct"))
+                _cp = _norm_cmp_val(cur_e.get("prv"))
+                _nf = _norm_cmp_val(nf)
+                _np = _norm_cmp_val(np_)
+                if _cf and _nf:
+                    return _cf == _nf and (not (_cp and _np) or _cp == _np)
+                if _cp and _np:
+                    return _cp == _np
+                return False
+
+            # Coba cocokkan key eksak dulu; jika TENT atau satu sumber tanpa periode tapi nilainya sama, gabung
+            _target_k = None
+            _exact_k = (ymd, _hm_norm, ccy, _topic, _per)
+            if _exact_k in _merged:
+                _target_k = _exact_k
+            else:
+                for _k in list(_merged.keys()):
+                    if _k[0] == ymd and _k[2] == ccy and _k[3] == _topic:
+                        if _k[4] == _per and (_k[1] == "TENT" or _hm_norm == "TENT"):
+                            _target_k = _k
+                            break
+                        if _k[1] == _hm_norm and _hm_norm != "TENT" and (not _k[4] or not _per):
+                            if _same_release_vals(_merged[_k], fct, prv):
+                                _target_k = _k
+                                break
+            if _target_k is None:
+                _merged[_exact_k] = {
+                    "ymd": ymd,
+                    "hm": _hm_norm,
+                    "ccy": ccy,
+                    "title": title.strip(),
+                    "stars": stars_n,
+                    "act": _clean_v(act),
+                    "fct": _clean_v(fct),
+                    "prv": _clean_v(prv),
+                    "is_speech": bool(is_speech),
+                    "is_tent": bool(is_tent or _hm_norm == "TENT"),
+                    "src": source,
+                }
+                return
+
+            _cur = _merged[_target_k]
+            # Promosikan key ke jam eksak & periode lengkap jika sebelumnya TENT/kosong
+            _best_hm = _hm_norm if (_target_k[1] == "TENT" and _hm_norm != "TENT") else _target_k[1]
+            _best_per = _target_k[4] or _per
+            _new_k = (ymd, _best_hm, ccy, _topic, _best_per)
+            if _new_k != _target_k:
+                del _merged[_target_k]
+                _cur["hm"] = _best_hm
+                if _best_hm != "TENT":
+                    _cur["is_tent"] = False
+                _merged[_new_k] = _cur
+            _cur["stars"] = max(_cur["stars"], stars_n)
+            _new_act = _clean_v(act)
+            _new_fct = _clean_v(fct)
+            _new_prv = _clean_v(prv)
+            if _new_act and (not _cur["act"] or source == "FXS"):
+                _cur["act"] = _new_act
+            if _new_fct and (not _cur["fct"] or source == "FXS"):
+                _cur["fct"] = _new_fct
+            if _new_prv and (not _cur["prv"] or source == "FXS"):
+                _cur["prv"] = _new_prv
+            # Jika salah satu sumber punya angka, jangan tandai pure speech
+            if _cur["act"] or _cur["fct"] or _cur["prv"]:
+                _cur["is_speech"] = False
+            else:
+                _cur["is_speech"] = _cur["is_speech"] and bool(is_speech)
+            # Utamakan judul FXStreet (lebih deskriptif dengan periode bulan/kuartal)
+            if source == "FXS" and len(title.strip()) >= 4:
+                _cur["title"] = title.strip()
+                _cur["src"] = "FXS"
+
+        # Sumber 1: FXStreet FULL SCHEDULE (rilis & belum rilis)
+        try:
+            from actuals_direct_fetcher import fetch_fxstreet_full_schedule
+            _fxs_all = fetch_fxstreet_full_schedule(_today_ymd, _tmr_ymd, max_age_sec=90) or []
+            for _fr in _fxs_all:
+                _cc = str(_fr.get("ccy") or "").upper().strip()
+                _du = str(_fr.get("dateUtc") or "").replace("Z", "+00:00")
+                if not _du:
+                    continue
+                try:
+                    _dt_w = datetime.datetime.fromisoformat(_du).astimezone(WIB)
+                except Exception:
+                    continue
+                _ymd = _dt_w.strftime("%Y-%m-%d")
+                if _ymd not in (_today_ymd, _tmr_ymd):
+                    continue
+                if _cc not in _ccy_set:
+                    _minor_hidden += 1
+                    continue
+                _is_all = bool(_fr.get("is_all_day"))
+                _is_tn = bool(_fr.get("is_tentative"))
+                _hm = "TENT" if (_is_all or _is_tn) else _dt_w.strftime("%H:%M")
+                _upsert_event(
+                    _ymd, _hm, _cc, str(_fr.get("event") or ""),
+                    int(_fr.get("impact_n") or 1),
+                    _fr.get("actual"), _fr.get("forecast"), _fr.get("previous"),
+                    bool(_fr.get("is_speech")), (_is_all or _is_tn), "FXS",
+                )
+        except Exception:
+            pass
+
+        # Sumber 2: ForexFactory cached events langsung (tanpa limit items[:36])
+        try:
+            if "_load_ff_cached_events" in globals():
+                for _ev in _load_ff_cached_events() or []:
+                    _cc = str(_ev.get("country") or "").upper().strip()
+                    _imp = str(_ev.get("impact") or "").strip()
+                    _tt = str(_ev.get("title") or "").strip()
+                    _rd = str(_ev.get("date") or "").strip()
+                    if _cc not in _ccy_set or _imp not in ("High", "Medium", "Low") or not _tt or not _rd:
+                        continue
+                    try:
+                        _dt_w = datetime.datetime.fromisoformat(_rd).astimezone(WIB)
+                    except Exception:
+                        continue
+                    _ymd = _dt_w.strftime("%Y-%m-%d")
+                    _hm = _dt_w.strftime("%H:%M")
+                    _is_sp = bool(re.search(r"\b(speaks|speech|bulletin|press conference|statement|minutes|testifies|symposium|forum|summit|meeting)\b", _tt, flags=re.I))
+                    _upsert_event(
+                        _ymd, _hm, _cc, _tt, _stars_n(_imp),
+                        _ev.get("actual"), _ev.get("forecast"), _ev.get("previous"),
+                        _is_sp, False, "FF",
+                    )
+        except Exception:
+            pass
+
+        # Sumber 3: unified_hub.calendar_hub
+        try:
+            _uh = globals().get("unified_hub")
+            _cal_hub = getattr(_uh, "calendar_hub", None) if _uh is not None else None
+            if _cal_hub is not None and hasattr(_cal_hub, "get_economic_calendar_today"):
+                for _ev in _cal_hub.get_economic_calendar_today(limit=60) or []:
+                    _cc = str(_ev.get("currency") or "").upper().strip()
+                    _tt = str(_ev.get("event") or "").strip()
+                    _tw = str(_ev.get("time_wib") or "").strip()
+                    if _cc not in _ccy_set or not _tt:
+                        continue
+                    _m_dt = re.search(r"(\d{4}-\d{2}-\d{2})", _tw)
+                    _ymd = _m_dt.group(1) if _m_dt else _today_ymd
+                    _m_hm = re.search(r"(\d{2}:\d{2})", _tw)
+                    _hm = _m_hm.group(1) if _m_hm else "TENT"
+                    _is_sp = bool(re.search(r"\b(speaks|speech|bulletin|press conference|statement|minutes|testifies|meeting)\b", _tt, flags=re.I))
+                    _upsert_event(
+                        _ymd, _hm, _cc, _tt, _stars_n(_ev.get("impact")),
+                        _ev.get("actual"), _ev.get("forecast"), _ev.get("previous"),
+                        _is_sp, (_hm == "TENT"), "HUB",
+                    )
+        except Exception:
+            pass
+
+        # Sumber 4: _fetch_precision_calendar_13() khusus untuk headline & ekstrak web actual
+        _headlines = []
+        _seen_hl = set()
+        _month_map = {
+            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+        }
+
+        def _is_stale_headline(txt_s):
+            _m_d = re.search(r"\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2}),?\s+(\d{4})\b", txt_s, flags=re.I)
+            if _m_d:
+                try:
+                    _mo = _month_map.get(_m_d.group(1)[:3].lower())
+                    _dy = int(_m_d.group(2))
+                    _yr = int(_m_d.group(3))
+                    if _mo:
+                        _hd = datetime.date(_yr, _mo, _dy)
+                        if abs((_now_wib.date() - _hd).days) > 2:
+                            return True
+                except Exception:
+                    pass
+            return False
+
+        def _trim_word(txt_s, max_ch=138):
+            _t = str(txt_s or "").strip()
+            if len(_t) <= max_ch:
+                return _t
+            _cut = _t[:max_ch - 3]
+            if " " in _cut:
+                _cut = _cut.rsplit(" ", 1)[0]
+            return _cut.rstrip(" ,;:-—") + "..."
+
+        def _add_hl(src_tag, raw_txt):
+            _t = str(raw_txt or "").strip()
+            if not _t or "{_cc}" in _t or "{{_cc}}" in _t:
+                return
+            # Bersihkan tag bersarang seperti [INFO] [Web] atau [Ledger] [FJ]
+            _m_nest = re.match(r"^\[(Web|FJ|Ledger|SERPER:[^\]]+)\]\s*(.*)$", _t, flags=re.I)
+            if _m_nest:
+                src_tag = _m_nest.group(1)
+                _t = _m_nest.group(2).strip()
+            _t = re.sub(r"^FinancialJuice:\s*", "", _t, flags=re.I)
+            _t = _t.replace("=>", "→").replace("<", "").replace(">", "")
+            _t = re.sub(r"\s*=\)\s*\[[^\]]*\]\s*$", "", _t).strip()
+            _t = re.sub(r"\s*→\s*\[[^\]]*\]\s*$", "", _t).strip()
+            _t = re.sub(r"\s+", " ", _t)
+            # Hapus pengulangan judul setelah nama media (mis. "- Reuters: ...")
+            _t = re.sub(r"\s+-\s+([^:]{2,35}):\s+.+$", r" — \1", _t)
+            if _is_stale_headline(_t):
+                return
+            _dk = re.sub(r"[^a-z0-9]+", "", _t.lower())[:55]
+            if not _dk or _dk in _seen_hl:
+                return
+            _seen_hl.add(_dk)
+            _headlines.append(f"- [{src_tag}] {_trim_word(_t, 138)}")
+
+        try:
+            _cal_raw = _fetch_precision_calendar_13() or ""
+            for _ln in _cal_raw.splitlines():
+                _s = _ln.strip()
+                if _s.startswith("[DATA_KALENDER_SUDAH_RILIS_LANGSUNG]:"):
+                    _rel_p = _s.split(":", 1)[1].strip()
+                    for _ri in [x.strip() for x in _rel_p.split(";") if x.strip()]:
+                        _m_r = re.match(r"^([A-Z]{3})\s+(⭐+)\s+(.+?)\s+\(Act:\s*([^,]+?)\s+vs\s+Fct:", _ri)
+                        if _m_r:
+                            _rc, _rs, _rt, _ra = _m_r.groups()
+                            _rtop, _rper = _canon_topic(_rc, _rt)
+                            for _k, _v in _merged.items():
+                                if _k[0] == _today_ymd and _k[2] == _rc and _k[3] == _rtop and _k[4] == _rper and not _v["act"]:
+                                    _v["act"] = _clean_v(_ra)
+                elif _s.startswith("- [Ledger]"):
+                    _inner = re.sub(r"^-\s*", "", _s[len("- [Ledger]"):].strip())
+                    _add_hl("Ledger", _inner)
+                elif _s.startswith("- [FJ]"):
+                    _add_hl("FJ", _s[len("- [FJ]"):].strip())
+                elif _s.startswith("- [Web]"):
+                    _add_hl("Web", _s[len("- [Web]"):].strip())
+                elif _s.startswith("- [SERPER:"):
+                    _m_sp = re.match(r"^-\s*\[SERPER:([^\]]+)\]\s*(.*)$", _s)
+                    if _m_sp:
+                        _add_hl(f"SERPER:{_m_sp.group(1)}", _m_sp.group(2))
+        except Exception:
+            pass
+
+        # Pisah hari ini & besok, urut KRONOLOGIS WIB asli (00:00 -> 23:59, TENT di akhir)
+        def _sort_ev(e):
+            _t_key = "99:99" if e["is_tent"] or not re.match(r"^\d{2}:\d{2}$", e["hm"]) else e["hm"]
+            return (_t_key, -e["stars"], e["ccy"], e["title"].lower())
+
+        _today_evs = sorted([e for e in _merged.values() if e["ymd"] == _today_ymd], key=_sort_ev)
+        _tmr_evs = sorted([e for e in _merged.values() if e["ymd"] == _tmr_ymd], key=_sort_ev)
+
+        def _fmt_ev_line(e):
+            _st = "⭐" * e["stars"]
+            _tm = "Tentatif" if (e["is_tent"] or e["hm"] == "TENT") else e["hm"]
+            _tt = e["title"].replace("<", "").replace(">", "")
+            if e["is_speech"] and not e["act"] and not e["fct"] and not e["prv"]:
+                return f"- {_tm} | {e['ccy']} {_st} {_tt} (Pidato/Non-angka)"
+            _parts = []
+            _parts.append(f"Act: {e['act']}" if e["act"] else "Act: -")
+            if e["fct"]:
+                _parts.append(f"Fct: {e['fct']}")
+            if e["prv"]:
+                _parts.append(f"Prev: {e['prv']}")
+            return f"- {_tm} | {e['ccy']} {_st} {_tt} | " + " | ".join(_parts)
+
+        # Analisis Aktual (Hari Ini) + Skor DXY Deterministik
+        _usd_score = 0.0
+        _rel_summary = []
+        _now_hm = _now_wib.strftime("%H:%M")
+        for _e in _today_evs:
+            if not _e["act"]:
+                continue
+            _pol = _polarity(_e["title"])
+            _va = _num_f(_e["act"])
+            _vf = _num_f(_e["fct"])
+            _vp = _num_f(_e["prv"])
+            _cmp_lbl = f"Fct {_e['fct']}" if _e["fct"] else (f"Prev {_e['prv']}" if _e["prv"] else "-")
+            _rel_summary.append(f"{_e['ccy']} {_e['title']}: {_e['act']} ({_cmp_lbl})")
+            if _pol == 0 or _va is None:
+                continue
+            _ref = _vf if _vf is not None else _vp
+            if _ref is None or _va == _ref:
+                continue
+            _w = 3.0 if _e["stars"] >= 3 else (2.0 if _e["stars"] == 2 else 1.0)
+            if _vf is None:
+                _w *= 0.4
+            _dir = 1.0 if _va > _ref else -1.0
+            if _pol == -1:
+                _dir *= -1.0
+            if _e["ccy"] == "USD":
+                _usd_score += _dir * _w
+            elif _e["ccy"] in _major_non_usd:
+                _usd_score -= _dir * _w * 0.6
+
+        # Skenario Pra-Rilis (IF/THEN) memakai Forecast vs Previous asli (TANPA '<' / '>'!)
+        _up_cands = []
+        for _e in (_today_evs + _tmr_evs):
+            if _e["act"] or _e["is_speech"]:
+                continue
+            if _e["ymd"] == _today_ymd and not _e["is_tent"] and re.match(r"^\d{2}:\d{2}$", _e["hm"]) and _e["hm"] < _now_hm:
+                continue
+            _pol = _polarity(_e["title"])
+            if _pol == 0:
+                continue
+            _vf = _num_f(_e["fct"])
+            _vp = _num_f(_e["prv"])
+            if _vf is None or _vp is None:
+                continue
+            _prio = (
+                -_e["stars"],
+                0 if _e["ccy"] == "USD" else (1 if _e["ccy"] in _major_non_usd else 2),
+                0 if _e["ymd"] == _today_ymd else 1,
+                _e["hm"],
+            )
+            _up_cands.append((_prio, _e, _pol, _vf, _vp))
+        _up_cands.sort(key=lambda x: x[0])
+
+        _if_then_lines = []
+        _seen_it = set()
+        for _, _e, _pol, _vf, _vp in _up_cands:
+            if len(_if_then_lines) >= 5:
+                break
+            _it_k = (_e["ymd"], _e["hm"], _e["ccy"], _e["title"][:22].lower())
+            if _it_k in _seen_it:
+                continue
+            _seen_it.add(_it_k)
+            _day_tag = "Hari ini" if _e["ymd"] == _today_ymd else "Besok"
+            _skew = "naik" if _vf > _vp else ("melandai" if _vf < _vp else "stagnan")
+            if _e["ccy"] == "USD":
+                if _pol == -1:
+                    _eff = f"di atas {_e['fct']}: DXY↓/XAU↑ | di bawah {_e['fct']}: DXY↑/XAU↓"
+                else:
+                    _eff = f"di atas {_e['fct']}: DXY↑/XAU↓ | di bawah {_e['fct']}: DXY↓/XAU↑"
+            else:
+                if _pol == -1:
+                    _eff = f"di atas {_e['fct']}: {_e['ccy']}↓/DXY↑ | di bawah {_e['fct']}: {_e['ccy']}↑/DXY↓"
+                else:
+                    _eff = f"di atas {_e['fct']}: {_e['ccy']}↑/DXY↓ | di bawah {_e['fct']}: {_e['ccy']}↓/DXY↑"
+            _short_tt = _e["title"].replace("Personal Consumption Expenditures - Price Index", "PCE Price Index").replace("Gross Domestic Product", "GDP").replace("Consumer Price Index", "CPI")
+            _if_then_lines.append(
+                f"• {_day_tag} {_e['hm']} {_e['ccy']} {'⭐' * _e['stars']} {_short_tt} "
+                f"(Fct {_e['fct']} vs Prev {_e['prv']}, konsensus {_skew}) → {_eff}"
+            )
+
+        # Fokus terdekat (3 event mendatang hari ini)
+        _next_today = [
+            e for e in _today_evs
+            if not e["act"] and not e["is_tent"] and re.match(r"^\d{2}:\d{2}$", e["hm"]) and e["hm"] >= _now_hm
+        ][:3]
+        _focus_txt = " | ".join(f"{e['hm']} {e['ccy']} {'⭐' * e['stars']} {e['title']}" for e in _next_today)
+
+        # Susun Kesimpulan Arah
+        if _rel_summary:
+            _status_txt = f"RILIS TERKONFIRMASI ({len(_rel_summary)} event): " + "; ".join(_rel_summary[:4])
+            if _usd_score >= 1.2:
+                _dxy_b = "BULLISH — rilis aktual mendukung penguatan USD"
+                _xau_b = "BEARISH — tertekan penguatan DXY pasca-rilis"
+                _btc_b = "BEARISH / KONSOLIDASI — likuiditas dolar mengetat"
+            elif _usd_score <= -1.2:
+                _dxy_b = "BEARISH — rilis aktual menekan USD"
+                _xau_b = "BULLISH — didukung pelemahan DXY pasca-rilis"
+                _btc_b = "BULLISH — sentimen likuiditas lebih longgar"
+            else:
+                _dxy_b = "NETRAL (dampak USD tipis; belum ada rilis USD/High-Impact signifikan)"
+                _xau_b = "NETRAL — tunggu katalis aktual sesi London/NY; cek /cek untuk teknikal"
+                _btc_b = "NETRAL — mengikuti likuiditas USD & risiko AS"
+        else:
+            _status_txt = "MENUNGGU RILIS AKTUAL (belum ada angka Actual terkonfirmasi pada jadwal hari ini)"
+            _dxy_b = "NETRAL — menunggu rilis aktual & respons sesi London/NY"
+            _xau_b = "NETRAL — ikuti struktur teknikal (/cek) & Gate 3B; waspada spike rilis"
+            _btc_b = "NETRAL — mengikuti likuiditas USD & sentimen risiko AS"
+
+        _hi_tmr = [f"{e['hm']} {e['ccy']} {e['title']}" for e in _tmr_evs if e["stars"] >= 3]
+        _hi_today = [f"{e['hm']} {e['ccy']} {e['title']}" for e in _today_evs if e["stars"] >= 3]
+
+        _macro_kw = re.compile(r"\b(fed|fomc|rba|boj|ecb|boe|snb|pboc|rate|cpi|pce|gdp|nfp|inflation|yield|treasury|bond|oil|gold|usd|dxy|tariff|interbank|unemployment|bank)\b", re.I)
+        _hl_sorted = [h for h in _headlines if _macro_kw.search(h)] + [h for h in _headlines if not _macro_kw.search(h)]
+        _hl_block = ("\n".join(_hl_sorted[:5])) if _hl_sorted else ""
+
+        _sec_today = f"▶ HARI INI ({_today_lbl}) — {len(_today_evs)} event\n" + (
+            "\n".join(_fmt_ev_line(e) for e in _today_evs) if _today_evs else "Tidak ada jadwal tercatat."
+        )
+        _tmr_hi_tag = " — Waspada High Impact" if _hi_tmr else ""
+        _sec_tmr = f"▶ BESOK ({_tmr_lbl}) — {len(_tmr_evs)} event{_tmr_hi_tag}\n" + (
+            "\n".join(_fmt_ev_line(e) for e in _tmr_evs) if _tmr_evs else "Tidak ada jadwal tercatat."
+        )
+        _minor_note = f"\n(+{_minor_hidden} event mata uang minor di luar 14 CCY disembunyikan)" if _minor_hidden > 0 else ""
+
+        _foot_lines = ["📊 KESIMPULAN ARAH", f"• Status Aktual: {_status_txt}"]
+        if _focus_txt:
+            _foot_lines.append(f"• Fokus Terdekat: {_focus_txt}")
+        if _hi_today:
+            _foot_lines.append("• High-Impact Hari Ini: " + " | ".join(_hi_today[:3]))
+        if _hi_tmr:
+            _foot_lines.append("• High-Impact Besok: " + " | ".join(_hi_tmr[:3]))
+        _foot_lines.extend([
+            f"• DXY: {_dxy_b}",
+            f"• XAUUSD: {_xau_b}",
+            f"• BTCUSDT: {_btc_b}",
+        ])
+        if _if_then_lines:
+            _foot_lines.append("")
+            _foot_lines.append("🎯 SKENARIO PRA-RILIS (IF/THEN)")
+            _foot_lines.extend(_if_then_lines)
+
+        _sec_tail = (f"📰 HEADLINE MAKRO\n{_hl_block}\n\n" if _hl_block else "") + "\n".join(_foot_lines) + _minor_note + "\n\n[AgentLang | Full Macro Feed]"
+
+        # Auto-split rapi per batas baris (batas aman 3650 karakter per pesan Telegram)
+        def _split_block(text_block, max_len=3580):
+            if len(text_block) <= max_len:
+                return [text_block]
+            _chunks = []
+            _cur = ""
+            for _line in text_block.splitlines():
+                _cand = (_cur + "\n" + _line) if _cur else _line
+                if len(_cand) <= max_len:
+                    _cur = _cand
+                else:
+                    if _cur:
+                        _chunks.append(_cur)
+                    _cur = _line[:max_len]
+            if _cur:
+                _chunks.append(_cur)
+            return _chunks
+
+        _hdr_main = f"📅 KALENDER EKONOMI FULL ({_now_lbl})\n\n"
+        _msgs = []
+        _b1 = _hdr_main + _sec_today
+        if len(_b1) + 2 + len(_sec_tmr) + 2 + len(_sec_tail) <= 3600:
+            _msgs = [_b1 + "\n\n" + _sec_tmr + "\n\n" + _sec_tail]
+        else:
+            _msgs.extend(_split_block(_b1, 3580))
+            if len(_sec_tmr) + 2 + len(_sec_tail) <= 3580:
+                _msgs.append(_sec_tmr + "\n\n" + _sec_tail)
+            else:
+                _msgs.extend(_split_block(_sec_tmr, 3580))
+                _msgs.extend(_split_block(_sec_tail, 3580))
+
+        _total = len(_msgs)
+        for _idx, _msg in enumerate(_msgs, 1):
+            _pref = f"[{_idx}/{_total}] " if _total > 1 else ""
+            send_telegram(_pref + _msg)
+            if _idx < _total:
+                time.sleep(0.45)
+
+        if "CHAT_HISTORY" in globals():
+            CHAT_HISTORY.append({"role": "User", "text": str(q)})
+            CHAT_HISTORY.append({"role": "AgentLang", "text": f"Kalender Full ({len(_today_evs)} hari ini, {len(_tmr_evs)} besok). {_status_txt}"[:1200]})
+    except Exception as _err:
+        send_telegram(f"⚠️ Gagal memuat /kalender: {type(_err).__name__}: {_err}")
 
 
 if __name__ == "__main__":

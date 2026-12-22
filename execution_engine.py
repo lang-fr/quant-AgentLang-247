@@ -37,19 +37,22 @@ class InstitutionalExecutionEngine:
         self.metaapi_account_id = os.getenv("METAAPI_ACCOUNT_ID", "").strip()
 
         # Konfigurasi Binance USD-M Futures (Testnet / Live) dengan fallback key
-        self.binance_use_testnet = os.getenv("BINANCE_USE_TESTNET", "true").strip().lower() != "false"
+        _demo_flag = os.getenv("BINANCE_DEMO_MODE", "").strip().lower() in ("1", "true", "yes", "on")
+        self.binance_use_testnet = _demo_flag or (os.getenv("BINANCE_USE_TESTNET", "true").strip().lower() != "false")
         if self.binance_use_testnet:
             self.binance_api_key = (
-                os.getenv("BINANCE_TESTNET_API_KEY", "").strip()
+                os.getenv("BINANCE_DEMO_API_KEY", "").strip()
+                or os.getenv("BINANCE_TESTNET_API_KEY", "").strip()
                 or os.getenv("BINANCE_API_KEY", "").strip()
             )
             self.binance_api_secret = (
-                os.getenv("BINANCE_TESTNET_SECRET", "").strip()
+                os.getenv("BINANCE_DEMO_SECRET", "").strip()
+                or os.getenv("BINANCE_TESTNET_SECRET", "").strip()
                 or os.getenv("BINANCE_API_SECRET", "").strip()
             )
             self.binance_base_urls = [
-                "https://testnet.binancefuture.com",
                 "https://demo-fapi.binance.com",
+                "https://testnet.binancefuture.com",
             ]
         else:
             self.binance_api_key = os.getenv("BINANCE_API_KEY", "").strip()
@@ -207,6 +210,29 @@ class InstitutionalExecutionEngine:
             return f"Binance {b['mode']}: Belum Terhubung ({b.get('detail', 'Cek API Key')})"
         return f"Binance {b['mode']}: Total ${b['usdt_balance']:.2f} USDT (Tersedia: ${b['available_balance']:.2f})"
 
+
+    def _place_conditional_order(self, params: dict) -> dict:
+        """Pasang STOP_MARKET / TAKE_PROFIT_MARKET lewat Algo Order API (2026) dengan fallback legacy."""
+        algo_params = {
+            "algoType": "CONDITIONAL",
+            "symbol": params["symbol"],
+            "side": params["side"],
+            "type": params["type"],
+            "triggerPrice": params["stopPrice"],
+            "workingType": params.get("workingType", "MARK_PRICE"),
+        }
+        if "closePosition" in params:
+            algo_params["closePosition"] = params["closePosition"]
+        if "quantity" in params:
+            algo_params["quantity"] = params["quantity"]
+        if "reduceOnly" in params:
+            algo_params["reduceOnly"] = params["reduceOnly"]
+
+        res = self._binance_request("POST", "/fapi/v1/algoOrder", algo_params)
+        if res.get("ok"):
+            return res
+        return self._binance_request("POST", "/fapi/v1/order", params)
+
     def _execute_binance_net_horizon(self, symbol: str, horizon_label: str, setup: dict, plan: dict) -> dict:
         clean_sym = "BTCUSDT"
         bal = self.get_binance_usdt_balance()
@@ -240,10 +266,7 @@ class InstitutionalExecutionEngine:
         self._binance_request("POST", "/fapi/v1/positionSide/dual", {"dualSidePosition": "false"})
         self._binance_request("POST", "/fapi/v1/leverage", {"symbol": clean_sym, "leverage": self.binance_leverage})
 
-        order_res = self._binance_request(
-            "POST",
-            "/fapi/v1/order",
-            {"symbol": clean_sym, "side": side, "type": "MARKET", "quantity": net_qty},
+        order_res = self._place_conditional_order({"symbol": clean_sym, "side": side, "type": "MARKET", "quantity": net_qty},
         )
         if not order_res.get("ok"):
             return {
@@ -263,13 +286,9 @@ class InstitutionalExecutionEngine:
                 "stopPrice": round(sl_px, 1),
                 "closePosition": "true",
                 "workingType": "MARK_PRICE",
-            },
-        )
+            })
         if not sl_res.get("ok"):
-            self._binance_request(
-                "POST",
-                "/fapi/v1/order",
-                {
+            self._place_conditional_order({
                     "symbol": clean_sym,
                     "side": opp_side,
                     "type": "MARKET",
@@ -306,24 +325,19 @@ class InstitutionalExecutionEngine:
                         "quantity": tqty,
                         "reduceOnly": "true",
                         "workingType": "MARK_PRICE",
-                    },
-                )
+                    })
                 st_lbl = "OK" if r_tp.get("ok") else f"Err:{r_tp.get('error', '')[:25]}"
                 tp_statuses.append(f"{lbl}@{round(tpx, 1)}[{st_lbl}]")
             tp_summary = " | ".join(tp_statuses)
         else:
-            tp_res = self._binance_request(
-                "POST",
-                "/fapi/v1/order",
-                {
+            tp_res = self._place_conditional_order({
                     "symbol": clean_sym,
                     "side": opp_side,
                     "type": "TAKE_PROFIT_MARKET",
                     "stopPrice": round(tp1_px, 1),
                     "closePosition": "true",
                     "workingType": "MARK_PRICE",
-                },
-            )
+                })
             tp_tag = "OK" if tp_res.get("ok") else f"Err:{tp_res.get('error', '')[:40]}"
             tp_summary = f"TP1(100%)@{round(tp1_px, 1)}[{tp_tag}]"
 
@@ -389,18 +403,14 @@ class InstitutionalExecutionEngine:
                                 for o in open_ords["data"]:
                                     if o.get("type") == "STOP_MARKET" and o.get("orderId"):
                                         self._binance_request("DELETE", "/fapi/v1/order", {"symbol": "BTCUSDT", "orderId": o["orderId"]})
-                            sl_bep = self._binance_request(
-                                "POST",
-                                "/fapi/v1/order",
-                                {
+                            sl_bep = self._place_conditional_order({
                                     "symbol": "BTCUSDT",
                                     "side": opp_side,
                                     "type": "STOP_MARKET",
                                     "stopPrice": bep_plus,
                                     "closePosition": "true",
                                     "workingType": "MARK_PRICE",
-                                },
-                            )
+                                })
                             if sl_bep.get("ok"):
                                 self._bep_moved_keys.add(key)
                                 msg = f"🛡️ AUTO-BEP BINANCE BTCUSDT: TP1 ({tp1_target}) tercapai -> SL digeser ke BEP+1 ({bep_plus})"
@@ -560,8 +570,47 @@ class InstitutionalExecutionEngine:
     # =========================================================================
     # FUNGSI UTAMA EKSEKUSI (BTC -> BINANCE FUTURES | XAU -> METAAPI / AUDIT)
     # =========================================================================
-    def execute_horizon_setup(self, symbol: str, horizon_label: str, setup: dict) -> dict:
+    def execute_horizon_setup(
+        self,
+        symbol: str,
+        horizon_label: str,
+        setup: dict,
+        spread_points: float | None = None,
+        basis_usd: float | None = None,
+    ) -> dict:
         plan = self.calculate_position_layers(symbol, setup)
+        antimanip_ctx = None
+        _is_gold_sym = ("XAU" in symbol.upper()) or ("GOLD" in symbol.upper())
+        if _is_gold_sym or spread_points is not None or basis_usd is not None:
+            _dir_hint = str(
+                (plan.get("direction") if isinstance(plan, dict) else "")
+                or (setup.get("direction") if isinstance(setup, dict) else "")
+                or ""
+            )
+            _fn_am = globals().get("evaluate_antimanip_combo")
+            if callable(_fn_am):
+                try:
+                    antimanip_ctx = _fn_am(
+                        symbol=symbol,
+                        spread_points=(float(spread_points) if spread_points is not None else None),
+                        basis_usd=(float(basis_usd) if basis_usd is not None else None),
+                        direction=_dir_hint,
+                    )
+                except TypeError:
+                    antimanip_ctx = _fn_am(
+                        symbol=symbol,
+                        spread_points=(float(spread_points) if spread_points is not None else None),
+                        basis_usd=(float(basis_usd) if basis_usd is not None else None),
+                    )
+            else:
+                kw_ctx = {"symbol": symbol}
+                if spread_points is not None:
+                    kw_ctx["spread_points"] = float(spread_points)
+                if basis_usd is not None:
+                    kw_ctx["basis_usd"] = float(basis_usd)
+                antimanip_ctx = get_antimanip_context(**kw_ctx)
+            if isinstance(plan, dict):
+                plan["antimanip_context"] = antimanip_ctx
 
         max_hard_lot = float(os.getenv("HARD_MAX_LOT_CAP", "0.50"))
         total_lot_chk = float(plan.get("total_lot", 0.0))
@@ -581,6 +630,25 @@ class InstitutionalExecutionEngine:
                 "errors": [f"Lot tidak valid / di luar batas aman (total_lot={total_lot_chk}, max={max_hard_lot})"],
                 "message": f"🛑 GUARD MUTLAK: Eksekusi {horizon_label} ({symbol}) diblokir karena lot {total_lot_chk} tidak valid atau melewati batas aman ({max_hard_lot} lot).",
             }
+
+        _am_hard_block = str(os.getenv("ANTIMANIP_HARD_BLOCK", "true")).strip().lower() in ("1", "true", "yes", "on")
+        _am_block_all = str(os.getenv("ANTIMANIP_BLOCK_ALL_HORIZONS", "false")).strip().lower() in ("1", "true", "yes", "on")
+        _hl_u = (horizon_label or "").upper()
+        _is_micro_hl = any(k in _hl_u for k in ("SCALP", "M1", "M5"))
+        if _is_gold_sym and _am_hard_block and (_am_block_all or _is_micro_hl):
+            if isinstance(antimanip_ctx, dict) and not antimanip_ctx.get("gate_passed", False):
+                _reasons = antimanip_ctx.get("block_reasons") or ["GATE_FAILED"]
+                return {
+                    "mode": "ANTIMANIP_GATE_BLOCKED",
+                    "horizon": horizon_label,
+                    "plan": plan,
+                    "placed": [],
+                    "errors": _reasons,
+                    "message": (
+                        f"🛑 ANTI-MANIP GATE BLOCKED: Eksekusi {horizon_label} ({symbol}) ditahan. "
+                        f"Alasan: {', '.join(str(r) for r in _reasons)}."
+                    ),
+                }
 
         if "BTC" in symbol.upper() and (self.binance_api_key and self.binance_api_secret):
             return self._execute_binance_net_horizon(symbol, horizon_label, setup, plan)
