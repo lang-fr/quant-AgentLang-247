@@ -371,7 +371,7 @@ class InstitutionalExecutionEngine:
             "horizon": horizon_label,
             "plan": plan,
             "message": (
-                f"Eksekusi Binance {bal['mode']} ({horizon_label}): 1 Posisi Net {side} {net_qty} BTC "
+                f"Binance USDⓈ-M {bal['mode']} ({horizon_label}): Net Position {side} {net_qty} BTC "
                 f"(Saldo: ${avail:.2f} | Risk: ${risk_usd} | Hard SL {round(sl_px, 1)} [{sl_tag}] | {tp_summary})."
             ),
         }

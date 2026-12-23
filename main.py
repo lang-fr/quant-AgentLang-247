@@ -669,7 +669,7 @@ def sanitize_and_enrich_setup_with_risk_engine(
     bep_offset = 1.0 if symbol == "XAUUSD" else 25.0
     bep_price = round(entry_ref + bep_offset if "BUY" in direction else entry_ref - bep_offset, 2)
     st["risk_summary"] = (
-        f"Total Lot: {total_lot} (L1:{l1} | L2:{l2} | L3:{l3}) | "
+        f"Total Qty/Lot: {total_lot} (T1:{l1} | T2:{l2} | T3:{l3}) | "
         f"Risk: ${risk_usd} | BEP+1: {bep_price}{re_note}"
         + (" [SL Dikalibrasi RiskEngine]" if sl_corrected else "")
     )
@@ -1318,7 +1318,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                     print("Record journal warning:", _rj_err)
 
                 layers_txt = "\n".join(
-                    f"  - Layer {l['layer']}: {l['order_type']} @ {l['price']} | Lot: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
+                    f"  - {'Tranche' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Layer'} {l['layer']}: {l['order_type']} @ {l['price']} | {'Qty' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Lot'}: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
                     for l in res["plan"]["layers"]
                 )
                 auto_exec_summary = (
@@ -1770,11 +1770,11 @@ def process_callback_query(cb: dict):
         except Exception:
             pass
         layers_txt = "\n".join(
-            f"  - Layer {l['layer']}: {l['order_type']} @ {l['price']} | Lot: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
+            f"  - {'Tranche' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Layer'} {l['layer']}: {l['order_type']} @ {l['price']} | {'Qty' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Lot'}: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
             for l in res["plan"]["layers"]
         )
         send_telegram(
-            f"✅ EKSEKUSI {horizon_code} DISETUJUI — {record['symbol']} (Setup #{sid})\n"
+            f"✅ ORDER CONFIRMED ({horizon_code}) — {record['symbol']} Perpetual (Setup #{sid})\n"
             f"Mode: {res['mode']} | {quota_msg}\n"
             f"{layers_txt}\n\n"
             f"Status: {res['message']}"
