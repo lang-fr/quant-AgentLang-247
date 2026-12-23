@@ -43,6 +43,7 @@ import time
 import sqlite3
 import threading
 import datetime
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
 import pytz
@@ -193,17 +194,34 @@ def init_db():
 
 
 def get_session_bucket_wib() -> Tuple[str, str, bool]:
-    """Mengembalikan (Label Lengkap, Kode Sesi ASIA/LONDON/NEW_YORK/DEAD_ZONE, IsActive)."""
+    """Mengembalikan (Label Lengkap, Kode Sesi ASIA/LONDON/NEW_YORK/DEAD_ZONE, IsActive).
+    Jendela Killzone aktif diselaraskan ke SSOT sniper_antimanip_gate (14:00-17:00 & 19:30-23:00 WIB).
+    """
     now_wib = datetime.datetime.now(WIB)
     hour = now_wib.hour
-    if 7 <= hour < 13:
-        return "ASIA TOKYO KILLZONE (07:00 - 13:00 WIB)", "ASIA", True
-    elif 13 <= hour < 19:
-        return "LONDON OPEN KILLZONE (13:00 - 19:00 WIB)", "LONDON", True
-    elif 19 <= hour or hour < 2:
-        return "NEW YORK / LONDON OVERLAP KILLZONE (19:00 - 02:00 WIB)", "NEW_YORK", True
-    else:
-        return "DEAD ZONE / BANK ROLLOVER (02:00 - 07:00 WIB)", "DEAD_ZONE", False
+    hhmm = hour * 60 + now_wib.minute
+    try:
+        from sniper_antimanip_gate import check_killzone_wib
+        kz_res = check_killzone_wib(now_wib)
+        kz_allowed = bool(kz_res.get("allowed", False))
+        kz_session = str(kz_res.get("session") or "OFF_KILLZONE")
+    except Exception:
+        in_lon = (14 * 60) <= hhmm <= (17 * 60)
+        in_ny = (19 * 60 + 30) <= hhmm <= (23 * 60)
+        kz_allowed = bool(in_lon or in_ny)
+        kz_session = "LONDON_KILLZONE" if in_lon else ("NY_OVERLAP_KILLZONE" if in_ny else "OFF_KILLZONE")
+
+    if kz_allowed:
+        if kz_session == "LONDON_KILLZONE":
+            return "LONDON KILLZONE (14:00 - 17:00 WIB)", "LONDON", True
+        return "NY OVERLAP KILLZONE (19:30 - 23:00 WIB)", "NEW_YORK", True
+    if 7 <= hour < 14:
+        return "ASIA / OFF KILLZONE (07:00 - 14:00 WIB)", "ASIA", False
+    if 14 <= hour < 19 or (hour == 19 and now_wib.minute < 30):
+        return "TRANSISI / OFF KILLZONE (17:00 - 19:30 WIB)", "LONDON", False
+    if hour >= 23 or hour < 2:
+        return "LATE NY / OFF KILLZONE (23:00 - 02:00 WIB)", "NEW_YORK", False
+    return "DEAD ZONE / BANK ROLLOVER (02:00 - 07:00 WIB)", "DEAD_ZONE", False
 
 
 def get_active_killzone_wib() -> Tuple[str, bool]:
@@ -362,6 +380,7 @@ def ask_ai_router(
     system_instruction: str = "",
     deep: bool = False,
     verified_context: Any = None,
+    prefer_fast_groq: bool = False,
 ) -> Tuple[str, str]:
     """Adapter universal dengan Anti-Hallucination Audit & injeksi fakta makro/MTF."""
     merged_sys = (
@@ -371,26 +390,21 @@ def ask_ai_router(
     )
     res, eng = "", "Quant Deterministic Engine"
 
-    if deep and hasattr(ai_router, "generate_institutional_analysis"):
+    if deep and not prefer_fast_groq and hasattr(ai_router, "generate_institutional_analysis"):
         try:
             r_out, e_out = ai_router.generate_institutional_analysis(prompt, merged_sys)
             if r_out:
                 res, eng = r_out, e_out
         except Exception:
             pass
-
-    if not res and hasattr(ai_router, "generate"):
+    elif hasattr(ai_router, "generate"):
         try:
-            _PING_FAST_SET = {'bro', 'bang', 'min', 'bot', 'tes', 'test', 'ping', 'halo', 'hi', 'p'}
-            _q_now = str(locals().get('q') or locals().get('m_txt') or locals().get('text') or '').strip().lower()
-            if _q_now in _PING_FAST_SET:
-                send_telegram('🤖 AgentLang aktif & online. Kirim /report, /hub xau, /hub btc, /etf, /cot, /audit, foto chart, atau pertanyaan riset.')
-                return
             r_out = ai_router.generate(
                 prompt=prompt,
                 system_instruction=merged_sys,
                 prefer_deep_reasoning=deep,
                 role="analysis",
+                prefer_fast_groq=prefer_fast_groq,
             )
             if r_out:
                 res = r_out
@@ -477,14 +491,19 @@ def polish_institutional_report_text(raw_text: str) -> str:
             fv = fz.get("fusion_verdict", {})
             oa_px = oa.get("price", 0)
             if oa_px and oa_px > 0:
-                basis = fz.get("basis_oanda_minus_tradexyz", 0.0)
+                basis = fz.get("basis_oanda_minus_tradexyz")
+                basis_txt = f"{basis:+} pts" if (basis is not None and fz.get("basis_is_live", False)) else "MISSING (non-live)"
+                sp_live = (oa.get("spread_is_live") is True) and (not oa.get("bid_ask_synthetic", False))
+                bid_txt = oa.get("bid") if (sp_live and oa.get("bid") is not None) else "N/A"
+                ask_txt = oa.get("ask") if (sp_live and oa.get("ask") is not None) else "N/A"
+                oa_px_txt = f"{oa_px}" if fz.get("oanda_is_live", True) else f"{oa_px} (fallback non-live)"
                 bw_list = cal.get("nearest_bid_support_walls", [])
                 aw_list = cal.get("nearest_ask_resistance_walls", [])
                 lq_cal = cal.get("calibrated_liquidation_clusters", {})
                 bw_txt = f"{bw_list[0]['oanda_fbs_price']} (${bw_list[0]['liquidity_usd']:,.0f})" if bw_list else "-"
                 aw_txt = f"{aw_list[0]['oanda_fbs_price']} (${aw_list[0]['liquidity_usd']:,.0f})" if aw_list else "-"
                 fusion_lines = [
-                    f"🎯 Sinkronisasi FBS / OANDA:XAUUSD: Live {oa_px} (Bid {oa.get('bid', '-')} / Ask {oa.get('ask', '-')}) | Basis vs tradeXYZ: {basis:+} pts",
+                    f"🎯 Sinkronisasi FBS / OANDA:XAUUSD: Live {oa_px_txt} (Bid {bid_txt} / Ask {ask_txt}) | Basis vs tradeXYZ: {basis_txt}",
                     f"• Chart OANDA Tech: EMA20 {oa.get('ema20', '-')} | EMA50 {oa.get('ema50', '-')} | RSI {oa.get('rsi_14', '-')} | ADX {oa.get('adx_14', '-')} | {oa.get('xau_xag_smt', '-')}",
                     f"• Level Likuiditas Terkalibrasi ke Harga FBS/OANDA: Bid Wall {bw_txt} | Ask Wall {aw_txt}",
                     f"• Cluster Likuidasi (25x) Skala OANDA: Short Liq {lq_cal.get('short_liq_25x_above', '-')} | Long Liq {lq_cal.get('long_liq_25x_below', '-')}",
@@ -963,28 +982,59 @@ def _build_live_antimanip_kwargs(sym_name: str) -> dict:
     if ("XAU" not in sym_u) and ("GOLD" not in sym_u):
         return kw
     try:
+        import math
         from oanda_tradexyz_fusion import get_fused_oanda_tradexyz_gold
         fz = get_fused_oanda_tradexyz_gold() or {}
         oa = fz.get("oanda_xauusd") or {}
         sp_raw = oa.get("spread")
-        if oa.get("spread_is_live", False) and sp_raw is not None:
+        if (
+            oa.get("spread_is_live") is True
+            and not oa.get("bid_ask_synthetic", False)
+            and oa.get("spread_source") not in ("MISSING_OR_INVALID_BID_ASK", "MISSING_TWELVEDATA_PRICE_ONLY", "MISSING_OANDA_FEED")
+            and sp_raw is not None
+            and not isinstance(sp_raw, bool)
+        ):
             sp_val = float(sp_raw)
-            if sp_val > 0.0:
+            b_raw = oa.get("bid")
+            a_raw = oa.get("ask")
+            ba_ok = True
+            if b_raw is not None and a_raw is not None:
+                b_val = float(b_raw)
+                a_val = float(a_raw)
+                ba_ok = (
+                    math.isfinite(b_val)
+                    and math.isfinite(a_val)
+                    and a_val > b_val
+                    and abs((a_val - b_val) - sp_val) <= 0.02
+                )
+            elif b_raw is not None or a_raw is not None:
+                ba_ok = False
+            if math.isfinite(sp_val) and sp_val > 0.0 and ba_ok:
                 kw["spread_points"] = round(sp_val * 100.0, 2)
-        if fz.get("basis_oanda_minus_tradexyz") is not None:
-            kw["basis_usd"] = float(fz.get("basis_oanda_minus_tradexyz"))
+        bs_raw = fz.get("basis_oanda_minus_tradexyz")
+        if (
+            fz.get("basis_is_live") is True
+            and fz.get("oanda_is_live") is True
+            and bs_raw is not None
+            and not isinstance(bs_raw, bool)
+        ):
+            bs_val = float(bs_raw)
+            if math.isfinite(bs_val):
+                kw["basis_usd"] = bs_val
     except Exception:
-        pass
+        return {}
     return kw
 
-def _format_antimanip_gold_panel() -> str:
+def _format_antimanip_gold_panel(direction: str = "") -> str:
     try:
         from sniper_antimanip_gate import (
             evaluate_antimanip_combo,
         )
 
+        dir_raw = str(direction or "").upper().strip()
+        dir_norm = "BUY" if ("BUY" in dir_raw or "LONG" in dir_raw) else ("SELL" if ("SELL" in dir_raw or "SHORT" in dir_raw) else "")
         kw = _build_live_antimanip_kwargs("XAUUSD")
-        res = evaluate_antimanip_combo("XAUUSD", **kw) or {}
+        res = evaluate_antimanip_combo("XAUUSD", direction=dir_norm, **kw) or {}
         ok = bool(res.get("gate_passed", False))
         badge = "PASS" if ok else "WAIT / BLOCKED"
         kz = res.get("killzone") or {}
@@ -1051,8 +1101,9 @@ def _format_antimanip_gold_panel() -> str:
         rtd = _f(rt.get("net_delta_usd"), 0)
         rtb = _c(rt.get("bias"))
         sh = "\U0001f6e1\ufe0f"
+        dir_lbl = dir_norm or "UNSPECIFIED"
         lines = [
-            f"{sh} GATE ANTI-MANIP GOLD (3B): {badge} | +{bn}",
+            f"{sh} GATE ANTI-MANIP GOLD (3B) [{dir_lbl}]: {badge} | +{bn}",
             f"- Killzone: {_c(kz.get('session'))} ({kz.get('time_wib', '-')})",
             f"- Alasan Tahan: {rs_t}",
             f"- Spread (OANDA proxy): {sp_t} | Basis: {bs_t}",
@@ -1133,12 +1184,9 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
             f"• Arah Condong Sebelum Rilis: {_bias.get('arah_condong_sebelum_rilis', '-')}"
         )
 
-    # Pada mode manual (/report atau /cek), langsung kirim Master Confirmation + Kartu Gate Fase 3B
+    # Pada mode manual (/report atau /cek), langsung kirim Master Confirmation (Kartu Gate 3B dikirim per-direction XAUUSD di loop aset)
     if not is_auto_scan:
         send_telegram(master_msg)
-        _am_panel = _format_antimanip_gold_panel()
-        if _am_panel:
-            send_telegram(_am_panel)
 
     bias_xau, bias_btc, bias_notes = _compute_calibrated_macro_biases(
         intel=intel,
@@ -1164,6 +1212,16 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
         if sym == "BTCUSDT" and intel.get("crypto_etf_whale"):
             asset_q["crypto_etf_whale"] = intel["crypto_etf_whale"]
         intraday_setup = refined_bundle.get("setups", {}).get("INTRADAY (M1-M5-M15-M30-H1-H4)", {})
+        if (not is_auto_scan) and sym == "XAUUSD":
+            _scalp_setup = refined_bundle.get("setups", {}).get("SESI / SCALP (M1-M5-M15)", {})
+            _xau_dir = str(intraday_setup.get("direction") or "")
+            if _xau_dir.upper() in ("", "WAIT", "NEUTRAL"):
+                _xau_dir = str(_scalp_setup.get("direction") or "")
+            if _xau_dir.upper() in ("WAIT", "NEUTRAL"):
+                _xau_dir = ""
+            _am_panel = _format_antimanip_gold_panel(direction=_xau_dir)
+            if _am_panel:
+                send_telegram(_am_panel)
         final_score = score
         try:
             _reg_info = hub_res.get("regime_and_guards", {}) if "hub_res" in locals() and isinstance(hub_res, dict) else {}
@@ -1318,7 +1376,7 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                     print("Record journal warning:", _rj_err)
 
                 layers_txt = "\n".join(
-                    f"  - {'Tranche' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Layer'} {l['layer']}: {l['order_type']} @ {l['price']} | {'Qty' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Lot'}: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
+                    f"  - {'Tranche' if ('USDT' in str(sym).upper() or 'BTC' in str(sym).upper()) else 'Layer'} {l['layer']}: {l['order_type']} @ {l['price']} | {'Qty' if ('USDT' in str(sym).upper() or 'BTC' in str(sym).upper()) else 'Lot'}: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
                     for l in res["plan"]["layers"]
                 )
                 auto_exec_summary = (
@@ -1389,6 +1447,7 @@ def auto_breaking_news_watcher_loop():
                     system_instruction="Anda analis makro institusional. Jawab singkat, padat, maksimal 4 baris tanpa simbol *, #, <, >.",
                     prefer_deep_reasoning=False,
                     role="news",
+                    prefer_fast_groq=True,
                 )
                 eng = getattr(ai_router, "analysis_engine", "Groq")
                 now_str = datetime.datetime.now(WIB).strftime("%H:%M:%S WIB")
@@ -1438,7 +1497,7 @@ def live_speech_continuous_worker(youtube_url: str):
                 f"2. Klasifikasikan nada: HAWKISH (USD naik, XAUUSD turun) atau DOVISH (USD turun, XAUUSD naik) atau NETRAL.\n"
                 f"3. Arah proyeksi XAUUSD & BTCUSDT saat pidato berlanjut/selesai."
             )
-            ai_summary, eng = ask_ai_router(prompt, deep=False, verified_context=snippet)
+            ai_summary, eng = ask_ai_router(prompt, deep=False, verified_context=snippet, prefer_fast_groq=True)
             now_str = datetime.datetime.now(WIB).strftime("%H:%M:%S WIB")
             send_telegram(f"🎙️ UPDATE PIDATO LIVE ({now_str} | {eng}):\n\n{ai_summary or snippet[:600]}")
 
@@ -1488,7 +1547,7 @@ def handle_breaking_news():
         f"Terjemahkan poin terpenting ke Bahasa Indonesia dan simpulkan dalam 3 bullet singkat "
         f"arah dampaknya terhadap XAUUSD (Emas), DXY, dan BTCUSDT."
     )
-    ai_summary, eng = ask_ai_router(prompt, deep=False, verified_context=raw_text)
+    ai_summary, eng = ask_ai_router(prompt, deep=False, verified_context=raw_text, prefer_fast_groq=True)
     header = (
         f"RADAR BREAKING NEWS REAL-TIME ({datetime.datetime.now(WIB).strftime('%H:%M WIB')})\n"
         f"Rem Darurat News USD (±45m): {'AKTIF ' + str(active_ev) if blackout else 'AMAN'}\n\n"
@@ -2668,6 +2727,7 @@ def _fetch_precision_calendar_13() -> str:
             _led_items = []
             if (__import__("os").path.exists(_led_today_p)):
                 try:
+                    import json as _j
                     _led_d = _j.loads(open(_led_today_p, "r", encoding="utf-8").read()) or {}
                     for _lk in reversed(list(_led_d.keys())):
                         _m_lv = re.search(r"=>\s*\[([^,\]]+)", str(_lk))
@@ -3243,6 +3303,7 @@ def telegram_polling_loop():
                                     system_instruction=sys_msg,
                                     prefer_deep_reasoning=False,
                                     role="analysis",
+                                    prefer_fast_groq=True,
                                 )
                                 ai_eng = getattr(ai_router, "analysis_engine", "AgentLang Chat")
                                 if not str(ai_txt or "").strip():
@@ -3262,6 +3323,7 @@ def telegram_polling_loop():
                                     system_instruction=sys_msg,
                                     prefer_deep_reasoning=False,
                                     role="analysis",
+                                    prefer_fast_groq=True,
                                 )
                                 ai_eng = getattr(ai_router, "analysis_engine", "AgentLang Macro")
                                 if not str(ai_txt or "").strip():

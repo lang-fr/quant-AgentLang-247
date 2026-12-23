@@ -761,9 +761,11 @@ def search_realtime_web(query: str, max_items: int = 6) -> str:
 
 
 def call_gemini_brain(system_prompt: str, user_prompt: str) -> str:
+    router_ran = False
     try:
         from ai_router import FlagshipAIRouter
         router = FlagshipAIRouter()
+        router_ran = True
         ans = router.generate(
             prompt=user_prompt,
             system_instruction=system_prompt,
@@ -775,30 +777,14 @@ def call_gemini_brain(system_prompt: str, user_prompt: str) -> str:
     except Exception:
         pass
 
-    if GEMINI_API_KEY:
-        for mdl in ("gemini-3.5-flash-lite", "gemini-2.5-pro"):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={GEMINI_API_KEY}"
-            payload = {
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 3000},
-            }
-            try:
-                resp = requests.post(url, json=payload, timeout=35)
-                data = resp.json()
-                if "candidates" in data:
-                    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            except Exception:
-                continue
-
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    if groq_key:
+    if (not router_ran) and groq_key:
         try:
             r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
                 json={
-                    "model": "openai/gpt-oss-120b",
+                    "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile",
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},

@@ -438,8 +438,29 @@ def run_autonomous_agent_turn(
     if enriched_context:
         prompt_body = f"{user_message}\n\n[RINGKASAN KONTEKS PASAR LIVE]:\n{enriched_context[:3500]}"
 
+    try:
+        from ai_router import (
+            get_active_gemini_models,
+            is_model_ready,
+            mark_model_failure,
+            mark_model_success,
+            _is_quota_exhausted_body,
+        )
+        _active_g = get_active_gemini_models(prefer_deep=False)
+    except Exception:
+        _active_g = ["gemini-3.5-flash-lite"]
+        is_model_ready = lambda _m: True
+        mark_model_failure = lambda _m, _c, _b="", _h=None: (0, 0)
+        mark_model_success = lambda _m: None
+        _is_quota_exhausted_body = lambda _b: False
+
+    _chosen_g = next((m for m in _active_g if is_model_ready(f"g1:{m}")), None)
+    if (not is_model_ready("gkey:1")) or (not _chosen_g):
+        return _run_groq_tools_turn(user_message, enriched_context, send_telegram_with_buttons_fn)
+
+    _cd_key = f"g1:{_chosen_g}"
     contents = [{"role": "user", "parts": [{"text": prompt_body}]}]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{_chosen_g}:generateContent?key={api_key}"
 
     for _step in range(4):
         payload = {
@@ -451,7 +472,13 @@ def run_autonomous_agent_turn(
         try:
             r = requests.post(url, json=payload, timeout=35)
             if r.status_code >= 400:
+                if r.status_code in (401, 403) or (r.status_code == 429 and _is_quota_exhausted_body(r.text)):
+                    mark_model_failure("gkey:1", r.status_code, r.text, r.headers)
+                if r.status_code in (404, 429, 500, 502, 503, 504):
+                    mark_model_failure(_cd_key, r.status_code, r.text, r.headers)
                 return _run_groq_tools_turn(user_message, enriched_context, send_telegram_with_buttons_fn)
+            mark_model_success(_cd_key)
+            mark_model_success("gkey:1")
             data = r.json()
             cand = (data.get("candidates") or [{}])[0]
             model_content = cand.get("content") or {}

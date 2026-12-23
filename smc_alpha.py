@@ -140,13 +140,39 @@ class InstitutionalSMCAlphaEngine:
         return bars_result
 
     def _detect_smt_divergence(self, symbol: str, primary_bars: list[dict]) -> dict:
-        if len(primary_bars) < 16:
-            return {"smt_signal": "NEUTRAL", "smt_label": "SMT Netral"}
+        sym_u = symbol.upper()
+        if "XAU" in sym_u or "GOLD" in sym_u:
+            try:
+                from sniper_antimanip_gate import detect_smt_divergence_xau_xag
+                gate_smt = detect_smt_divergence_xau_xag() or {}
+                raw_sig = str(gate_smt.get("smt_signal") or "NONE").upper()
+                if "BULL" in raw_sig:
+                    sig = "BULLISH"
+                elif "BEAR" in raw_sig:
+                    sig = "BEARISH"
+                else:
+                    sig = "NEUTRAL"
+                return {
+                    "smt_signal": sig,
+                    "smt_label": f"Gate3B SMT M15 ({raw_sig})",
+                    "source": "GATE_3B_SSOT",
+                    "bonus_scored_in_gate3b": True,
+                }
+            except Exception:
+                return {
+                    "smt_signal": "NEUTRAL",
+                    "smt_label": "Gate3B SMT Unavailable",
+                    "source": "GATE_3B_SSOT",
+                    "bonus_scored_in_gate3b": True,
+                }
 
-        corr_symbol = "ETHUSDT" if "BTC" in symbol.upper() else "XAGUSD"
+        if len(primary_bars) < 16:
+            return {"smt_signal": "NEUTRAL", "smt_label": "SMT Netral", "bonus_scored_in_gate3b": False}
+
+        corr_symbol = "ETHUSDT" if "BTC" in sym_u else "XAGUSD"
         corr_bars = self._fetch_ohlc_series(corr_symbol, "M15")
         if len(corr_bars) < 16:
-            return {"smt_signal": "NEUTRAL", "smt_label": "SMT Netral"}
+            return {"smt_signal": "NEUTRAL", "smt_label": "SMT Netral", "bonus_scored_in_gate3b": False}
 
         p_prev_low = min(b["low"] for b in primary_bars[-14:-4])
         p_curr_low = min(b["low"] for b in primary_bars[-4:])
@@ -162,13 +188,15 @@ class InstitutionalSMCAlphaEngine:
             return {
                 "smt_signal": "BULLISH",
                 "smt_label": f"Bullish SMT ({symbol} LL vs {corr_symbol} HL)",
+                "bonus_scored_in_gate3b": False,
             }
         if p_curr_high > p_prev_high and c_curr_high < c_prev_high:
             return {
                 "smt_signal": "BEARISH",
                 "smt_label": f"Bearish SMT ({symbol} HH vs {corr_symbol} LH)",
+                "bonus_scored_in_gate3b": False,
             }
-        return {"smt_signal": "NEUTRAL", "smt_label": "SMT Terkorelasi Normal"}
+        return {"smt_signal": "NEUTRAL", "smt_label": "SMT Terkorelasi Normal", "bonus_scored_in_gate3b": False}
 
     def _fetch_derivatives_matrix(self, symbol: str, recent_bars: list[dict]) -> dict:
         if "BTC" not in symbol.upper():
@@ -258,21 +286,24 @@ class InstitutionalSMCAlphaEngine:
     def _evaluate_killzone_and_asian_sweep(self, m15_bars: list[dict], live_price: float) -> dict:
         now_wib = datetime.datetime.now(self.wib)
         hr = now_wib.hour
-        if 7 <= hr < 14:
-            kz_name = "ASIA_ACCUMULATION"
-            is_prime = False
-        elif 14 <= hr < 18:
-            kz_name = "LONDON_KILLZONE"
-            is_prime = True
-        elif hr == 18:
-            kz_name = "LONDON_NY_OVERLAP_KILLZONE"
-            is_prime = True
-        elif hr >= 19 or hr < 2:
-            kz_name = "NY_KILLZONE_SILVER_BULLET"
-            is_prime = True
-        else:
+        try:
+            from sniper_antimanip_gate import check_killzone_wib
+            kz_gate = check_killzone_wib(now_wib)
+            is_prime = bool(kz_gate.get("allowed", False))
+            sess = str(kz_gate.get("session") or "OFF_KILLZONE")
+        except Exception:
+            hhmm = hr * 60 + now_wib.minute
+            in_lon = (14 * 60) <= hhmm <= (17 * 60)
+            in_ny = (19 * 60 + 30) <= hhmm <= (23 * 60)
+            is_prime = bool(in_lon or in_ny)
+            sess = "LONDON_KILLZONE" if in_lon else ("NY_OVERLAP_KILLZONE" if in_ny else "OFF_KILLZONE")
+
+        if is_prime:
+            kz_name = sess
+        elif 2 <= hr < 7:
             kz_name = "DEAD_ZONE_ROLLOVER"
-            is_prime = False
+        else:
+            kz_name = "OFF_KILLZONE"
 
         asian_sweep = "Belum Ada Sweep"
         if len(m15_bars) >= 32 and live_price > 0:
@@ -740,11 +771,6 @@ class InstitutionalSMCAlphaEngine:
             return (live_price * 0.0065, live_price * 0.0120, live_price * 0.0320)
         if horizon_mode == "SWING":
             return (live_price * 0.0150, live_price * 0.0280, live_price * 0.1800)
-        return (live_price * 0.0150, live_price * 0.0280, live_price * 0.4200)
-        if horizon_mode == "INTRADAY":
-            return (live_price * 0.0040, live_price * 0.0085, live_price * 0.0280)
-        if horizon_mode == "SWING":
-            return (live_price * 0.0090, live_price * 0.0185, live_price * 0.1800)
         return (live_price * 0.0150, live_price * 0.0280, live_price * 0.4200)
 
     def _detect_macro_extreme_convergence(
@@ -1235,11 +1261,14 @@ class InstitutionalSMCAlphaEngine:
             score += 3
 
         q_tel = self.asset_telemetry.get(sym, {})
-        smt_sig = q_tel.get("smt", {}).get("smt_signal", "NEUTRAL")
-        if smt_sig == macro_bias and macro_bias in ("BULLISH", "BEARISH"):
-            score += 7
-        elif smt_sig != "NEUTRAL" and smt_sig != macro_bias:
-            score -= 6
+        smt_info = q_tel.get("smt", {})
+        smt_sig = smt_info.get("smt_signal", "NEUTRAL")
+        # Hindari double counting SMT XAU/XAG yang sudah diskor di Gate Anti-Manipulasi 3B
+        if not smt_info.get("bonus_scored_in_gate3b", False):
+            if smt_sig == macro_bias and macro_bias in ("BULLISH", "BEARISH"):
+                score += 7
+            elif smt_sig != "NEUTRAL" and smt_sig != macro_bias:
+                score -= 6
 
         kz_info = q_tel.get("kz", {})
         if kz_info.get("is_prime_killzone"):

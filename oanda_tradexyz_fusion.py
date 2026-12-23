@@ -1,9 +1,22 @@
+import math
 import os
+import threading
 import time
 import requests
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 _CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_CACHE_LOCK = threading.Lock()
+
+
+def _to_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def fetch_oanda_xauusd_tv() -> Dict[str, Any]:
@@ -53,17 +66,36 @@ def fetch_oanda_xauusd_tv() -> Dict[str, Any]:
             sym = row.get("s", "")
             d = row.get("d", [])
             if sym and len(d) >= 18:
-                _c = float(d[0] or 0.0)
-                _b = float(d[1] or 0.0)
-                _a = float(d[2] or 0.0)
-                if _b <= 0 or _b > _c or (_c - _b) > 1.0:
-                    _b = round(_c - 0.08, 3)
-                if _a <= 0 or _a < _c or (_a - _c) > 1.0:
-                    _a = round(_c + 0.08, 3)
+                _c_raw = _to_finite_float(d[0])
+                _c = _c_raw if (_c_raw is not None and _c_raw > 0.0) else 0.0
+                _b_raw = _to_finite_float(d[1])
+                _a_raw = _to_finite_float(d[2])
+                _bid_live = (
+                    _c > 0.0
+                    and _b_raw is not None
+                    and _b_raw > 0.0
+                    and _b_raw <= _c
+                    and (_c - _b_raw) <= 1.0
+                )
+                _ask_live = (
+                    _c > 0.0
+                    and _a_raw is not None
+                    and _a_raw > 0.0
+                    and _a_raw >= _c
+                    and (_a_raw - _c) <= 1.0
+                )
+                _spread_live = bool(_bid_live and _ask_live and (_a_raw > _b_raw))
+                _b = round(_b_raw, 3) if _spread_live else None
+                _a = round(_a_raw, 3) if _spread_live else None
+                _spread = round(_a_raw - _b_raw, 3) if _spread_live else None
                 parsed[sym] = {
                     "close": _c,
                     "bid": _b,
                     "ask": _a,
+                    "spread": _spread,
+                    "spread_is_live": _spread_live,
+                    "spread_source": "TRADINGVIEW_OANDA_BID_ASK" if _spread_live else "MISSING_OR_INVALID_BID_ASK",
+                    "bid_ask_synthetic": False,
                     "open": float(d[3] or 0.0),
                     "high": float(d[4] or 0.0),
                     "low": float(d[5] or 0.0),
@@ -97,10 +129,12 @@ def fetch_oanda_xauusd_tv() -> Dict[str, Any]:
                 "source": "TradingView OANDA:XAUUSD (FBS Spot Sync)",
                 "symbol": "OANDA:XAUUSD",
                 "price": round(xau["close"], 3),
-                "bid": round(xau["bid"], 3),
-                "ask": round(xau["ask"], 3),
-                "spread": round(max(0.0, xau["ask"] - xau["bid"]), 3),
-                "spread_is_live": True,
+                "bid": xau["bid"],
+                "ask": xau["ask"],
+                "spread": xau["spread"],
+                "spread_is_live": bool(xau["spread_is_live"]),
+                "spread_source": xau["spread_source"],
+                "bid_ask_synthetic": False,
                 "open": round(xau["open"], 2),
                 "high": round(xau["high"], 2),
                 "low": round(xau["low"], 2),
@@ -132,15 +166,27 @@ def fetch_oanda_xauusd_tv() -> Dict[str, Any]:
                     "source": "TwelveData XAU/USD (Fallback OANDA Sync)",
                     "symbol": "OANDA:XAUUSD",
                     "price": round(px, 3),
-                    "bid": round(px - 0.08, 3),
-                    "ask": round(px + 0.08, 3),
-                    "spread": 0.16,
+                    "bid": None,
+                    "ask": None,
+                    "spread": None,
                     "spread_is_live": False,
+                    "spread_source": "MISSING_TWELVEDATA_PRICE_ONLY",
+                    "bid_ask_synthetic": False,
                 }
         except Exception:
             pass
 
-    return {"symbol": "OANDA:XAUUSD", "price": 0.0, "error": "Feed OANDA:XAUUSD sementara tidak tersedia"}
+    return {
+        "symbol": "OANDA:XAUUSD",
+        "price": 0.0,
+        "bid": None,
+        "ask": None,
+        "spread": None,
+        "spread_is_live": False,
+        "spread_source": "MISSING_OANDA_FEED",
+        "bid_ask_synthetic": False,
+        "error": "Feed OANDA:XAUUSD sementara tidak tersedia",
+    }
 
 
 def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]:
@@ -151,8 +197,9 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
     3) Kalibrasi otomatis level likuiditas tradeXYZ ke skala harga OANDA:XAUUSD (FBS).
     """
     now = time.time()
-    if not force_refresh and _CACHE["data"] and (now - _CACHE["ts"] < 20):
-        return _CACHE["data"]
+    with _CACHE_LOCK:
+        if not force_refresh and _CACHE["data"] and (now - _CACHE["ts"] < 20):
+            return _CACHE["data"]
 
     oanda = fetch_oanda_xauusd_tv()
     txyz = {}
@@ -162,12 +209,18 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
     except Exception as e:
         txyz = {"error": str(e)[:80]}
 
-    oanda_px = float(oanda.get("price") or 0.0)
-    txyz_mark = float(txyz.get("mark_price") or 0.0)
-    if oanda_px <= 0 and txyz_mark > 0:
-        oanda_px = txyz_mark
+    raw_oanda_px = _to_finite_float(oanda.get("price"))
+    raw_oanda_px = raw_oanda_px if (raw_oanda_px is not None and raw_oanda_px > 0.0) else 0.0
+    oanda_is_live = raw_oanda_px > 0.0
 
-    basis_spread = round(oanda_px - txyz_mark, 2) if (oanda_px > 0 and txyz_mark > 0) else 0.0
+    raw_txyz_mark = _to_finite_float(txyz.get("mark_price"))
+    txyz_mark = raw_txyz_mark if (raw_txyz_mark is not None and raw_txyz_mark > 0.0) else 0.0
+    txyz_is_live = txyz_mark > 0.0
+
+    oanda_px = raw_oanda_px if oanda_is_live else (txyz_mark if txyz_is_live else 0.0)
+    basis_is_live = bool(oanda_is_live and txyz_is_live)
+    basis_spread = round(raw_oanda_px - txyz_mark, 2) if basis_is_live else None
+    cal_offset = basis_spread if basis_spread is not None else 0.0
 
     # Kalibrasi Liquidity Walls & Liquidation Cluster tradeXYZ ke harga OANDA:XAUUSD (FBS)
     raw_bids = txyz.get("liquidity_heatmap_bid_walls", [])
@@ -176,7 +229,7 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
 
     cal_bid_walls = [
         {
-            "oanda_fbs_price": round(float(b["price"]) + basis_spread, 2),
+            "oanda_fbs_price": round(float(b["price"]) + cal_offset, 2),
             "tradexyz_price": float(b["price"]),
             "liquidity_usd": b["liquidity_usd"],
         }
@@ -184,7 +237,7 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
     ]
     cal_ask_walls = [
         {
-            "oanda_fbs_price": round(float(a["price"]) + basis_spread, 2),
+            "oanda_fbs_price": round(float(a["price"]) + cal_offset, 2),
             "tradexyz_price": float(a["price"]),
             "liquidity_usd": a["liquidity_usd"],
         }
@@ -194,7 +247,7 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
     cal_liq = {}
     for k, v in raw_liq.items():
         if isinstance(v, (int, float)) and v > 0:
-            cal_liq[k] = round(float(v) + basis_spread, 2)
+            cal_liq[k] = round(float(v) + cal_offset, 2)
 
     of = txyz.get("orderflow_footprint", {})
     net_delta = float(of.get("net_orderflow_delta_usd", 0.0))
@@ -294,13 +347,16 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
             "buy_setup": buy_plan,
         },
         "oanda_xauusd": oanda,
+        "oanda_is_live": oanda_is_live,
         "tradexyz_gold": {
             "mark_price": txyz_mark,
+            "is_live": txyz_is_live,
             "open_interest_usd": txyz.get("open_interest_usd", 0),
             "funding_hourly_pct": txyz.get("funding_rate_hourly_pct", 0),
             "orderflow": of,
         },
         "basis_oanda_minus_tradexyz": basis_spread,
+        "basis_is_live": basis_is_live,
         "calibrated_fbs_oanda_levels": {
             "nearest_bid_support_walls": cal_bid_walls,
             "nearest_ask_resistance_walls": cal_ask_walls,
@@ -312,6 +368,7 @@ def get_fused_oanda_tradexyz_gold(force_refresh: bool = False) -> Dict[str, Any]
             "recommended_execution_reference": f"Gunakan harga OANDA:XAUUSD ({oanda_px}) untuk Limit/SL/TP di FBS",
         },
     }
-    _CACHE["ts"] = now
-    _CACHE["data"] = result
+    with _CACHE_LOCK:
+        _CACHE["ts"] = time.time()
+        _CACHE["data"] = result
     return result

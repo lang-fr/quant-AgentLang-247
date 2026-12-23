@@ -72,45 +72,74 @@ def analyze_telegram_chart(
         "4. Catatan Risiko & Peringatan (jika struktur masih choppy atau melawan arus HTF)."
     )
 
-    last_err = ""
-    for model_name in ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt_text},
-                        {"inline_data": {"mime_type": mime_type, "data": img_b64}},
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 2048,
-            },
-        }
-        try:
-            resp = requests.post(url, json=payload, timeout=45)
-            if resp.status_code >= 400:
-                last_err = f"{model_name} HTTP {resp.status_code}"
+    try:
+        from ai_router import (
+            get_active_gemini_models,
+            is_model_ready,
+            mark_model_failure,
+            mark_model_success,
+            _is_quota_exhausted_body,
+        )
+        gemini_models = get_active_gemini_models(prefer_deep=False)
+    except Exception:
+        gemini_models = ["gemini-3.5-flash-lite"]
+        is_model_ready = lambda _m: True
+        mark_model_failure = lambda _m, _c, _b="", _h=None: (0, 0)
+        mark_model_success = lambda _m: None
+        _is_quota_exhausted_body = lambda _b: False
+
+    last_err = "Semua model Vision sedang cooldown" if not is_model_ready("gkey:1") else ""
+    if is_model_ready("gkey:1"):
+        for model_name in gemini_models:
+            cd = f"g1:{model_name}"
+            if not is_model_ready(cd):
+                last_err = f"{model_name} cooldown"
                 continue
-            data = resp.json()
-            parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-            texts = [p.get("text", "") for p in parts if p.get("text") and not p.get("thought")]
-            if texts:
-                result_txt = "\n".join(texts).strip()
-                try:
-                    import agent_brain
-                    agent_brain.remember_lesson(
-                        f"Vision Chart ({user_note[:60]}): {result_txt[:260]}",
-                        category="vision_chart",
-                        symbol="ALL",
-                        importance=3,
-                    )
-                except Exception:
-                    pass
-                return f"👁️ ANALISA GEMINI VISION ({model_name}):\n\n{result_txt}"
-        except Exception as e:
-            last_err = f"{model_name} err: {str(e)[:80]}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+            payload = {
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": prompt_text},
+                            {"inline_data": {"mime_type": mime_type, "data": img_b64}},
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "maxOutputTokens": 2048,
+                },
+            }
+            try:
+                resp = requests.post(url, json=payload, timeout=45)
+                if resp.status_code >= 400:
+                    last_err = f"{model_name} HTTP {resp.status_code}"
+                    if resp.status_code in (401, 403) or (resp.status_code == 429 and _is_quota_exhausted_body(resp.text)):
+                        mark_model_failure("gkey:1", resp.status_code, resp.text, resp.headers)
+                        mark_model_failure(cd, resp.status_code, resp.text, resp.headers)
+                        break
+                    if resp.status_code in (404, 429, 500, 502, 503, 504):
+                        mark_model_failure(cd, resp.status_code, resp.text, resp.headers)
+                    continue
+                data = resp.json()
+                parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+                texts = [p.get("text", "") for p in parts if p.get("text") and not p.get("thought")]
+                if texts:
+                    mark_model_success(cd)
+                    mark_model_success("gkey:1")
+                    result_txt = "\n".join(texts).strip()
+                    try:
+                        import agent_brain
+                        agent_brain.remember_lesson(
+                            f"Vision Chart ({user_note[:60]}): {result_txt[:260]}",
+                            category="vision_chart",
+                            symbol="ALL",
+                            importance=3,
+                        )
+                    except Exception:
+                        pass
+                    return f"👁️ ANALISA GEMINI VISION ({model_name}):\n\n{result_txt}"
+            except Exception as e:
+                last_err = f"{model_name} err: {str(e)[:80]}"
 
     return f"Model Vision sedang sibuk/limit ({last_err}). Coba kirim ulang gambar beberapa saat lagi."
