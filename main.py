@@ -1,3 +1,4 @@
+import re as _re_poll
 try:
     import autonomous_hands
 except Exception as _ah_err:
@@ -3303,7 +3304,9 @@ def telegram_polling_loop():
                     threading.Thread(target=reply_chat, daemon=True).start()
 
         except Exception as e:
-            print("Polling error:", e)
+            _safe_poll_err = _re_poll.sub(r"/bot[^/\s]+/", "/bot[REDACTED]/", str(e))
+            _safe_poll_err = _re_poll.sub(r"(?i)(key|secret|token)=[^&\s]+", r"\1=[REDACTED]", _safe_poll_err)
+            print("Polling error:", _safe_poll_err)
             session = requests.Session()
             time.sleep(5)
 
