@@ -212,26 +212,59 @@ class InstitutionalExecutionEngine:
 
 
     def _place_conditional_order(self, params: dict) -> dict:
-        """Pasang STOP_MARKET / TAKE_PROFIT_MARKET lewat Algo Order API (2026) dengan fallback legacy."""
+        """Pasang STOP_MARKET / TAKE_PROFIT_MARKET lewat Algo Order API (2026) dengan validasi aman & fallback legacy."""
+        if not isinstance(params, dict):
+            return {"ok": False, "error": f"INVALID_ORDER_PARAMS type={type(params).__name__}"}
+
+        order_type = str(params.get("type") or "").upper()
+        cond_types = ("STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT", "TRAILING_STOP_MARKET")
+        if order_type not in cond_types:
+            print(f"[COND_GUARD] Bypass non-conditional type={order_type} keys={sorted(params.keys())}")
+            return self._binance_request("POST", "/fapi/v1/order", params)
+
+        trigger = params.get("stopPrice") or params.get("triggerPrice") or params.get("activatePrice")
+        if trigger is None or str(trigger).strip() == "":
+            msg = f"MISSING_TRIGGER_PRICE type={order_type} keys={sorted(params.keys())}"
+            print(f"[COND_GUARD] {msg}")
+            return {"ok": False, "error": msg}
+
         algo_params = {
             "algoType": "CONDITIONAL",
-            "symbol": params["symbol"],
-            "side": params["side"],
-            "type": params["type"],
-            "triggerPrice": params["stopPrice"],
+            "symbol": params.get("symbol"),
+            "side": params.get("side"),
+            "type": order_type,
+            "triggerPrice": trigger,
             "workingType": params.get("workingType", "MARK_PRICE"),
         }
-        if "closePosition" in params:
-            algo_params["closePosition"] = params["closePosition"]
-        if "quantity" in params:
-            algo_params["quantity"] = params["quantity"]
-        if "reduceOnly" in params:
-            algo_params["reduceOnly"] = params["reduceOnly"]
+        if "positionSide" in params:
+            algo_params["positionSide"] = params["positionSide"]
+        if "closePosition" in params and str(params["closePosition"]).lower() == "true":
+            algo_params["closePosition"] = "true"
+        else:
+            if "quantity" in params:
+                algo_params["quantity"] = params["quantity"]
+            if "reduceOnly" in params:
+                algo_params["reduceOnly"] = params["reduceOnly"]
+        if "price" in params:
+            algo_params["price"] = params["price"]
+        if "timeInForce" in params:
+            algo_params["timeInForce"] = params["timeInForce"]
 
-        res = self._binance_request("POST", "/fapi/v1/algoOrder", algo_params)
-        if res.get("ok"):
-            return res
-        return self._binance_request("POST", "/fapi/v1/order", params)
+        try:
+            res = self._binance_request("POST", "/fapi/v1/algoOrder", algo_params)
+            if res.get("ok"):
+                return res
+            print(f"[ALGO_ORDER_FAIL] {order_type} {params.get('symbol')}: {res}")
+        except Exception as exc:
+            print(f"[ALGO_ORDER_EXC] {order_type} {params.get('symbol')}: {exc}")
+
+        try:
+            fb = self._binance_request("POST", "/fapi/v1/order", params)
+            if not fb.get("ok"):
+                print(f"[LEGACY_COND_FAIL] {order_type} {params.get('symbol')}: {fb}")
+            return fb
+        except Exception as exc:
+            return {"ok": False, "error": f"COND_ORDER_EXC: {exc}"}
 
     def _execute_binance_net_horizon(self, symbol: str, horizon_label: str, setup: dict, plan: dict) -> dict:
         clean_sym = "BTCUSDT"
@@ -266,8 +299,7 @@ class InstitutionalExecutionEngine:
         self._binance_request("POST", "/fapi/v1/positionSide/dual", {"dualSidePosition": "false"})
         self._binance_request("POST", "/fapi/v1/leverage", {"symbol": clean_sym, "leverage": self.binance_leverage})
 
-        order_res = self._place_conditional_order({"symbol": clean_sym, "side": side, "type": "MARKET", "quantity": net_qty},
-        )
+        order_res = self._binance_request("POST", "/fapi/v1/order", {"symbol": clean_sym, "side": side, "type": "MARKET", "quantity": net_qty})
         if not order_res.get("ok"):
             return {
                 "mode": mode_label,
@@ -276,10 +308,7 @@ class InstitutionalExecutionEngine:
                 "message": f"Order Binance {bal['mode']} gagal: {order_res.get('error')}",
             }
 
-        sl_res = self._binance_request(
-            "POST",
-            "/fapi/v1/order",
-            {
+        sl_res = self._place_conditional_order({
                 "symbol": clean_sym,
                 "side": opp_side,
                 "type": "STOP_MARKET",
@@ -288,14 +317,13 @@ class InstitutionalExecutionEngine:
                 "workingType": "MARK_PRICE",
             })
         if not sl_res.get("ok"):
-            self._place_conditional_order({
+            self._binance_request("POST", "/fapi/v1/order", {
                     "symbol": clean_sym,
                     "side": opp_side,
                     "type": "MARKET",
                     "quantity": net_qty,
                     "reduceOnly": "true",
-                },
-            )
+                })
             return {
                 "mode": mode_label,
                 "horizon": horizon_label,
@@ -314,10 +342,7 @@ class InstitutionalExecutionEngine:
             tp_legs = [("TP1(50%)", tp1_px, q1), ("TP2(30%)", tp2_px, q2), ("TP3(20%)", tp3_px, q3)]
             tp_statuses = []
             for lbl, tpx, tqty in tp_legs:
-                r_tp = self._binance_request(
-                    "POST",
-                    "/fapi/v1/order",
-                    {
+                r_tp = self._place_conditional_order({
                         "symbol": clean_sym,
                         "side": opp_side,
                         "type": "TAKE_PROFIT_MARKET",
@@ -403,6 +428,15 @@ class InstitutionalExecutionEngine:
                                 for o in open_ords["data"]:
                                     if o.get("type") == "STOP_MARKET" and o.get("orderId"):
                                         self._binance_request("DELETE", "/fapi/v1/order", {"symbol": "BTCUSDT", "orderId": o["orderId"]})
+                            # Binance 2026: STOP_MARKET berada di openAlgoOrders (cancel via DELETE /fapi/v1/algoOrder)
+                            open_algos = self._binance_request("GET", "/fapi/v1/openAlgoOrders", {"symbol": "BTCUSDT"})
+                            if open_algos.get("ok"):
+                                _ao_data = open_algos.get("data")
+                                _ao_list = _ao_data if isinstance(_ao_data, list) else (_ao_data.get("orders", []) if isinstance(_ao_data, dict) else [])
+                                for ao in _ao_list:
+                                    _ao_type = str(ao.get("orderType") or ao.get("type") or "").upper()
+                                    if _ao_type == "STOP_MARKET" and ao.get("algoId"):
+                                        self._binance_request("DELETE", "/fapi/v1/algoOrder", {"symbol": "BTCUSDT", "algoId": ao["algoId"]})
                             sl_bep = self._place_conditional_order({
                                     "symbol": "BTCUSDT",
                                     "side": opp_side,
