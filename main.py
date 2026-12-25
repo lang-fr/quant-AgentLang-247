@@ -122,6 +122,32 @@ MIN_CONFLUENCE_SCORE = int(os.getenv("MIN_CONFLUENCE_SCORE", "75"))
 MAX_ENTRIES_PER_SESSION = int(os.getenv("MAX_ENTRIES_PER_SESSION", "3"))
 MAX_DAILY_DRAWDOWN_PCT = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "3.0"))
 AUTO_EXECUTE_ENABLED = os.getenv("AUTO_EXECUTE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+TRADING_ENABLED = os.getenv("TRADING_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_exec_success(res: Any) -> bool:
+    """Validasi strict hasil execute_horizon_setup berdasarkan mode & message aktual (fail-closed)."""
+    if not isinstance(res, dict):
+        return False
+    if res.get("ok") is False:
+        return False
+    if "error" in str(res.get("status", "")).lower():
+        return False
+    mode = str(res.get("mode") or "").upper()
+    msg_l = str(res.get("message") or "").lower()
+    if not mode or any(k in mode for k in ("BLOCKED", "ERROR", "FAIL", "EXCEPTION")):
+        return False
+    if mode == "SIMULATION_JOURNAL":
+        return False
+    if mode == "METAAPI_MT5_DEMO":
+        return bool(res.get("placed"))
+    if "BINANCE" in mode:
+        if any(k in msg_l for k in ("ditahan", "gagal", "darurat")):
+            return False
+        return "net position" in msg_l
+    if "placed" in res:
+        return bool(res.get("placed"))
+    return False
 DB_PATH = "quant_agentlang_247.db"
 WIB = pytz.timezone("Asia/Jakarta")
 
@@ -666,24 +692,9 @@ def sanitize_and_enrich_setup_with_risk_engine(
     l3 = max(0.01, round(total_lot * 0.30, 2))
 
     re_note = ""
-    if risk_mod is not None:
-        try:
-            for cls_name in ("InstitutionalRiskEngine", "RiskEngine"):
-                if hasattr(risk_mod, cls_name):
-                    re_inst = getattr(risk_mod, cls_name)()
-                    if hasattr(re_inst, "evaluate_setup"):
-                        re_out = re_inst.evaluate_setup(
-                            symbol=symbol,
-                            entry=entry_ref,
-                            sl=_parse_first_float(st.get("sl"), entry_ref),
-                            balance=exec_engine.balance,
-                            risk_pct=exec_engine.risk_pct,
-                        )
-                        if isinstance(re_out, dict) and re_out.get("lot_per_layer"):
-                            re_note = f" | RiskEngine Lot/Layer: {re_out['lot_per_layer']}"
-                    break
-        except Exception:
-            pass
+    # Catatan: evaluate_setup tidak tersedia pada InstitutionalRiskEngine, dan
+    # evaluate_trade_signal selalu menulis ke tabel SQLite daily_equity_tracker.
+    # Sengaja tidak dipanggil pada formatter laporan agar tetap read-only.
 
     bep_offset = 1.0 if symbol == "XAUUSD" else 25.0
     bep_price = round(entry_ref + bep_offset if "BUY" in direction else entry_ref - bep_offset, 2)
@@ -1338,7 +1349,9 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
 
         auto_executed_now = False
         auto_exec_summary = ""
-        if AUTO_EXECUTE_ENABLED and fresh_qualified and not blackout and quota_ok_global:
+        if AUTO_EXECUTE_ENABLED and fresh_qualified and not blackout and quota_ok_global and not TRADING_ENABLED:
+            print("[KILL_SWITCH] TRADING_ENABLED=false; auto-execute diblokir.")
+        elif TRADING_ENABLED and AUTO_EXECUTE_ENABLED and fresh_qualified and not blackout and quota_ok_global:
             # Prioritaskan Intraday -> Scalp -> Swing yang lolos >= 75
             priority_order = {"INTRADAY": 1, "SCALP": 2, "SWING": 3}
             fresh_qualified.sort(key=lambda x: priority_order.get(x["horizon_code"], 9))
@@ -1347,44 +1360,67 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
             chosen_st = chosen_auto["setup"]
 
             try:
-                q_res = check_and_consume_session_quota(sym, chosen_h_code)
-                core_quota_ok, core_quota_msg = (q_res[0], str(q_res[1])) if isinstance(q_res, tuple) else (bool(q_res), "Kuota Core OK")
-            except Exception:
-                core_quota_ok, core_quota_msg = True, "Kuota Core OK"
-
-            if core_quota_ok:
-                _am_kw_auto = _build_live_antimanip_kwargs(sym)
-                res = exec_engine.execute_horizon_setup(sym, chosen_h_code, chosen_st, **_am_kw_auto)
-                update_setup_status(setup_id, f"AUTO_EXECUTED_{chosen_h_code}")
-                record_sop_session_entry(sym, chosen_h_code)
-                auto_executed_now = True
-                try:
-                    record_trade_journal(
-                        symbol=sym,
-                        horizon=chosen_h_code,
-                        direction=chosen_st.get("direction", "BUY"),
-                        entry=_parse_first_float(chosen_st.get("entry"), refined_bundle["live_price"]),
-                        sl=_parse_first_float(chosen_st.get("sl"), refined_bundle["live_price"]),
-                        tp1=_parse_first_float(chosen_st.get("tp1"), refined_bundle["live_price"]),
-                        tp2=_parse_first_float(chosen_st.get("tp2"), refined_bundle["live_price"]),
-                        tp3=_parse_first_float(chosen_st.get("tp3"), refined_bundle["live_price"]),
-                        score=final_score,
-                        mode=f"AUTO_{res.get('mode', 'SIM')}",
-                        notes=f"Auto-Executed Setup #{setup_id} ({chosen_h_code})",
+                q_res = check_and_consume_session_quota(consume=False, max_per_session=MAX_ENTRIES_PER_SESSION)
+                if isinstance(q_res, dict):
+                    core_quota_ok = bool(q_res.get("allowed", False))
+                    core_quota_msg = (
+                        f"Sesi {q_res.get('session_name', '-')}: {q_res.get('session_used', '?')}/{q_res.get('session_max', MAX_ENTRIES_PER_SESSION)} "
+                        f"| Harian: {q_res.get('daily_used', '?')}/9 | PnL: {q_res.get('daily_pnl_pct', 0.0)}%"
                     )
-                except Exception as _rj_err:
-                    print("Record journal warning:", _rj_err)
+                else:
+                    core_quota_ok = False
+                    core_quota_msg = f"Kuota Core invalid (fail-closed): {type(q_res).__name__}"
+            except Exception as _q_err:
+                core_quota_ok = False
+                core_quota_msg = f"Kuota Core error (fail-closed): {_q_err}"
 
-                layers_txt = "\n".join(
-                    f"  - {'Tranche' if ('USDT' in str(sym).upper() or 'BTC' in str(sym).upper()) else 'Layer'} {l['layer']}: {l['order_type']} @ {l['price']} | {'Qty' if ('USDT' in str(sym).upper() or 'BTC' in str(sym).upper()) else 'Lot'}: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
-                    for l in res["plan"]["layers"]
-                )
-                auto_exec_summary = (
-                    f"⚡ AUTO-EXECUTE {chosen_h_code} AKTIF — {sym} (Setup #{setup_id} | Skor {final_score}/100)\n"
-                    f"Mode: {res['mode']} | {quota_msg_global} | {core_quota_msg}\n"
-                    f"{layers_txt}\n"
-                    f"Status: {res['message']}"
-                )
+            if not core_quota_ok:
+                print(f"[QUOTA_GUARD] {sym} {chosen_h_code} ditahan: {core_quota_msg}")
+            else:
+                _am_kw_auto = _build_live_antimanip_kwargs(sym)
+                try:
+                    res = exec_engine.execute_horizon_setup(sym, chosen_h_code, chosen_st, **_am_kw_auto)
+                except Exception as _exec_err:
+                    res = {"mode": "EXEC_EXCEPTION", "message": str(_exec_err)}
+                _res_ok = _is_exec_success(res)
+                if _res_ok:
+                    update_setup_status(setup_id, f"AUTO_EXECUTED_{chosen_h_code}")
+                    record_sop_session_entry(sym, chosen_h_code)
+                    try:
+                        check_and_consume_session_quota(consume=True, max_per_session=MAX_ENTRIES_PER_SESSION)
+                    except Exception as _qc_err:
+                        print(f"[EXEC_GUARD] Gagal consume core session quota: {_qc_err}")
+                    auto_executed_now = True
+                    try:
+                        record_trade_journal(
+                            symbol=sym,
+                            horizon=chosen_h_code,
+                            direction=chosen_st.get("direction", "BUY"),
+                            entry=_parse_first_float(chosen_st.get("entry"), refined_bundle["live_price"]),
+                            sl=_parse_first_float(chosen_st.get("sl"), refined_bundle["live_price"]),
+                            tp1=_parse_first_float(chosen_st.get("tp1"), refined_bundle["live_price"]),
+                            tp2=_parse_first_float(chosen_st.get("tp2"), refined_bundle["live_price"]),
+                            tp3=_parse_first_float(chosen_st.get("tp3"), refined_bundle["live_price"]),
+                            score=final_score,
+                            mode=f"AUTO_{res.get('mode', 'SIM')}",
+                            notes=f"Auto-Executed Setup #{setup_id} ({chosen_h_code})",
+                        )
+                    except Exception as _rj_err:
+                        print("Record journal warning:", _rj_err)
+
+                    _plan_layers = (res.get("plan") or {}).get("layers") or []
+                    layers_txt = "\n".join(
+                        f"  - {'Tranche' if ('USDT' in str(sym).upper() or 'BTC' in str(sym).upper()) else 'Layer'} {l.get('layer', '?')}: {l.get('order_type', '-')} @ {l.get('price', '-')} | {'Qty' if ('USDT' in str(sym).upper() or 'BTC' in str(sym).upper()) else 'Lot'}: {l.get('lot', '-')} | SL: {l.get('sl', '-')} | TP: {l.get('tp', '-')}"
+                        for l in _plan_layers
+                    ) or "  - (detail layer tidak tersedia)"
+                    auto_exec_summary = (
+                        f"⚡ AUTO-EXECUTE {chosen_h_code} AKTIF — {sym} (Setup #{setup_id} | Skor {final_score}/100)\n"
+                        f"Mode: {res.get('mode', 'UNKNOWN')} | {quota_msg_global} | {core_quota_msg}\n"
+                        f"{layers_txt}\n"
+                        f"Status: {res.get('message', '-')}"
+                    )
+                else:
+                    print(f"[EXEC_GUARD] {sym} {chosen_h_code} tidak dianggap eksekusi sukses (mode={res.get('mode') if isinstance(res, dict) else type(res).__name__}): {res.get('message', res) if isinstance(res, dict) else res}")
 
         buttons = None
         if not auto_executed_now and (not is_auto_scan or fresh_qualified):
@@ -1803,11 +1839,24 @@ def process_callback_query(cb: dict):
             send_telegram(f"⚠️ Setup #{sid} ({horizon_code}) belum memiliki Entry/SL valid (status WAIT).")
             return
 
+        if not TRADING_ENABLED:
+            send_telegram(f"🛑 KILL SWITCH AKTIF (TRADING_ENABLED=false). Eksekusi manual {horizon_code} — {record['symbol']} (Setup #{sid}) diblokir.")
+            return
+
         try:
             _am_kw_man = _build_live_antimanip_kwargs(record["symbol"])
             res = exec_engine.execute_horizon_setup(record["symbol"], horizon_code, chosen_setup, **_am_kw_man)
         except Exception as exec_err:
             send_telegram(f"❌ GAGAL EKSEKUSI {horizon_code} — {record['symbol']} (Setup #{sid}):\n{exec_err}")
+            return
+        _man_ok = _is_exec_success(res)
+        if not _man_ok:
+            _m_mode = str(res.get("mode", "UNKNOWN")) if isinstance(res, dict) else type(res).__name__
+            _m_msg = str(res.get("message", res)) if isinstance(res, dict) else str(res)
+            if _m_mode == "SIMULATION_JOURNAL":
+                send_telegram(f"📝 SIMULATION_JOURNAL {horizon_code} — {record['symbol']} (Setup #{sid}): tidak ada order broker terpasang; status/kuota tidak diubah.\n{_m_msg}")
+            else:
+                send_telegram(f"⚠️ Eksekusi {horizon_code} — {record['symbol']} (Setup #{sid}) belum terkonfirmasi sukses ({_m_mode}); status/kuota tidak diubah.\n{_m_msg}")
             return
         update_setup_status(sid, f"APPROVED_{horizon_code}")
         record_sop_session_entry(record["symbol"], horizon_code)
