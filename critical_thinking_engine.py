@@ -335,6 +335,7 @@ class CriticalThinkingEngine:
                 res = ai_router.generate(prompt, prefer_deep_reasoning=deep)
                 if res and len(str(res).strip()) > 15:
                     return str(res).strip()
+                return None
             if hasattr(ai_router, "refine_setup"):
                 res = ai_router.refine_setup(prompt)
                 if res and len(str(res).strip()) > 15:
@@ -472,13 +473,44 @@ class CriticalThinkingEngine:
             judge_text, fab3 = self.sanitize_ai_text_against_whitelist(judge_raw or "", allowed_numbers)
             fabricated_all = fab1 + fab2 + fab3
 
-        # Hitung penyesuaian skor objektif
-        hallucination_penalty = len(fabricated_all) * 6
-        judge_veto = bool(judge_text and ("TAHAN" in judge_text.upper() or "VETO" in judge_text.upper() or "BATAL" in judge_text.upper()))
+        # Hitung penyesuaian skor objektif (cap hallucination_penalty & parse hanya baris Putusan Hakim)
+        hallucination_penalty = min(len(fabricated_all) * 6, 18)
+        _verdict_seg = ""
+        _jlines = [ln.strip() for ln in (judge_text or "").splitlines() if ln.strip()]
+        for _ln in reversed(_jlines):
+            if re.search(r"\bPUTUSAN\b", _ln, re.IGNORECASE):
+                if ":" in _ln:
+                    _after = _ln.rsplit(":", 1)[-1].strip()
+                    if _after:
+                        _verdict_seg = _after
+                        break
+                _verdict_seg = re.sub(r"\([^)]*LANJUT[^)]*TAHAN[^)]*\)", "", _ln, flags=re.IGNORECASE)
+                break
+        if not _verdict_seg:
+            _non_inv = [
+                _ln for _ln in _jlines
+                if not re.search(r"SYARAT\s+BATAL|PRE-MORTEM", _ln, re.IGNORECASE)
+            ]
+            if _non_inv:
+                _verdict_seg = _non_inv[-1]
+        _vu = _verdict_seg.upper()
+        if not _vu:
+            judge_veto = False
+        elif re.search(r"\b(TAHAN|VETO)\b", _vu):
+            judge_veto = True
+        elif re.match(r"^\s*LANJUT\b", _vu):
+            judge_veto = False
+        else:
+            judge_veto = bool(re.search(r"\bBATAL\b", _vu))
         veto_penalty = 10 if judge_veto else 0
 
         total_penalty = grounding["grounding_penalty"] + hallucination_penalty + veto_penalty
         critical_score = max(0, min(100, int(base_score) - total_penalty))
+        if total_penalty > 0:
+            logger.warning(
+                f"[CT_PENALTY] {symbol} base={base_score} -> critical={critical_score} "
+                f"(grounding=-{grounding['grounding_penalty']}, halluc=-{hallucination_penalty} {fabricated_all[:5]}, veto=-{veto_penalty})"
+            )
         min_required = int(calibration["required_min_score"])
 
         passed = (
