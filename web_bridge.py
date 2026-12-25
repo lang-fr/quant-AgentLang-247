@@ -1,4 +1,5 @@
 import os
+import hmac
 import json
 import threading
 import datetime
@@ -40,15 +41,18 @@ def tradingview_webhook():
     Contoh payload: {"secret": "...", "symbol": "XAUUSD", "action": "BUY", "price": 3680.5, "tf": "M15", "note": "FVG Sweep"}
     """
     expected_secret = os.getenv("WEBHOOK_SECRET", "").strip()
-    data = request.get_json(silent=True) or {}
+    if not expected_secret:
+        return jsonify({"status": "webhook_disabled"}), 503
 
-    if expected_secret and str(data.get("secret", "")).strip() != expected_secret:
+    data = request.get_json(silent=True) or {}
+    provided_secret = str(data.get("secret", "")).strip()
+    if not hmac.compare_digest(provided_secret, expected_secret):
         return jsonify({"status": "unauthorized"}), 401
 
     if _ALERT_CALLBACK is not None:
         threading.Thread(target=_ALERT_CALLBACK, args=(data,), daemon=True).start()
 
-    return jsonify({"status": "accepted", "received": data}), 200
+    return jsonify({"status": "accepted"}), 200
 
 
 def start_web_bridge_in_background():
@@ -56,7 +60,8 @@ def start_web_bridge_in_background():
     port = int(os.getenv("PORT", "8080"))
 
     def _run():
-        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+        host = os.getenv("WEB_BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        app.run(host=host, port=port, debug=False, use_reloader=False)
 
     t = threading.Thread(target=_run, daemon=True)
     t.start()
