@@ -401,8 +401,15 @@ class FlagshipAIRouter:
             res, code = self._post_anthropic(model_name, prompt, system_instruction)
             if res:
                 return res, model_name
-            if code in (401, 403, 429):
-                break
+            if code in (400, 401, 403, 429):
+                with self._state_lock:
+                    _ant_err = self.last_route_log.get(model_name, "")
+                _low_credit = code == 400 and ("credit" in _ant_err.lower() or "balance" in _ant_err.lower())
+                if _low_credit or code in (401, 403, 429):
+                    _cd_sec = 21600 if _low_credit else 900
+                    mark_model_cooldown(f"ant:{model_name}", _cd_sec)
+                    logger.warning(f"Anthropic [{model_name}] HTTP {code} (cooldown={_cd_sec}s): {_compact_err(_ant_err, 120)}")
+                    break
         return None, ""
 
 
@@ -464,7 +471,12 @@ class FlagshipAIRouter:
                 ch = (r.json().get("choices") or [{}])[0]
                 txt = ((ch.get("message") or {}).get("content") or "").strip()
                 if txt:
+                    self._set_route_log(model, "OK (OpenRouter/Backup)")
                     return clean_plain_text(txt), f"{model} (OpenRouter/Backup)"
+            else:
+                _or_err = f"HTTP {r.status_code}: {_compact_err(r.text, 140)}"
+                self._set_route_log(model, _or_err)
+                logger.warning(f"OpenRouter [{model}] {_or_err}")
         except Exception as e:
             logger.warning(f"Backup OpenRouter error: {e}")
         return None, ""
@@ -484,9 +496,9 @@ class FlagshipAIRouter:
 
         groq_env = os.getenv("GROQ_MODEL", "").strip()
         base_models = (
-            ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile")
+            ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
             if prefer_deep
-            else ("llama-3.3-70b-versatile", "qwen/qwen3.8-27b", "openai/gpt-oss-120b")
+            else ("qwen/qwen3.8-27b", "openai/gpt-oss-120b")
         )
         g_models = tuple(dict.fromkeys(m for m in ((groq_env,) + base_models) if m))
         for gm in g_models:
@@ -499,6 +511,7 @@ class FlagshipAIRouter:
                 if resp.status_code >= 400:
                     err_msg = f"HTTP {resp.status_code}: {_compact_err(resp.text, 140)}"
                     self._set_route_log(gm, err_msg)
+                    logger.warning(f"Groq [{gm}] {err_msg}")
                     if resp.status_code in (404, 429, 500, 502, 503, 504):
                         mark_model_failure(cd, resp.status_code, resp.text, resp.headers)
                     continue
