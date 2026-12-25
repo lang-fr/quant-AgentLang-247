@@ -1392,18 +1392,19 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
                         print(f"[EXEC_GUARD] Gagal consume core session quota: {_qc_err}")
                     auto_executed_now = True
                     try:
+                        _a_live = refined_bundle["live_price"]
+                        _a_tp1 = _parse_first_float(chosen_st.get("tp1"), _a_live)
+                        _a_tp2 = _parse_first_float(chosen_st.get("tp2"), _a_tp1)
+                        _a_tp3 = _parse_first_float(chosen_st.get("tp3"), _a_tp2)
                         record_trade_journal(
                             symbol=sym,
-                            horizon=chosen_h_code,
+                            playbook=f"AUTO_{chosen_h_code}_{res.get('mode', 'SIM')}",
                             direction=chosen_st.get("direction", "BUY"),
-                            entry=_parse_first_float(chosen_st.get("entry"), refined_bundle["live_price"]),
-                            sl=_parse_first_float(chosen_st.get("sl"), refined_bundle["live_price"]),
-                            tp1=_parse_first_float(chosen_st.get("tp1"), refined_bundle["live_price"]),
-                            tp2=_parse_first_float(chosen_st.get("tp2"), refined_bundle["live_price"]),
-                            tp3=_parse_first_float(chosen_st.get("tp3"), refined_bundle["live_price"]),
-                            score=final_score,
-                            mode=f"AUTO_{res.get('mode', 'SIM')}",
-                            notes=f"Auto-Executed Setup #{setup_id} ({chosen_h_code})",
+                            entry_price=_parse_first_float(chosen_st.get("entry"), _a_live),
+                            sl_price=_parse_first_float(chosen_st.get("sl"), _a_live),
+                            tp_price=_a_tp2,
+                            score=int(final_score),
+                            notes=f"Auto-Executed Setup #{setup_id} ({chosen_h_code}) | TP1={_a_tp1} TP2={_a_tp2} TP3={_a_tp3}",
                         )
                     except Exception as _rj_err:
                         print("Record journal warning:", _rj_err)
@@ -1862,25 +1863,27 @@ def process_callback_query(cb: dict):
         record_sop_session_entry(record["symbol"], horizon_code)
         live_px = float(record["bundle"].get("live_price", 0.0))
         try:
+            _m_tp1 = _parse_first_float(chosen_setup.get("tp1"), live_px)
+            _m_tp2 = _parse_first_float(chosen_setup.get("tp2"), _m_tp1)
+            _m_tp3 = _parse_first_float(chosen_setup.get("tp3"), _m_tp2)
             record_trade_journal(
                 symbol=record["symbol"],
-                horizon=horizon_code,
+                playbook=f"MANUAL_{horizon_code}_{res.get('mode', 'SIM')}",
                 direction=chosen_setup.get("direction", "BUY"),
-                entry=_parse_first_float(chosen_setup.get("entry"), live_px),
-                sl=_parse_first_float(chosen_setup.get("sl"), live_px),
-                tp1=_parse_first_float(chosen_setup.get("tp1"), live_px),
-                tp2=_parse_first_float(chosen_setup.get("tp2"), live_px),
-                tp3=_parse_first_float(chosen_setup.get("tp3"), live_px),
+                entry_price=_parse_first_float(chosen_setup.get("entry"), live_px),
+                sl_price=_parse_first_float(chosen_setup.get("sl"), live_px),
+                tp_price=_m_tp2,
                 score=0,
-                mode=f"MANUAL_{res.get('mode', 'SIM')}",
-                notes=f"Approved via Telegram Button #{sid}",
+                notes=f"Approved via Telegram Button #{sid} ({horizon_code}) | TP1={_m_tp1} TP2={_m_tp2} TP3={_m_tp3}",
             )
-        except Exception:
-            pass
+        except Exception as _rj_err:
+            print("Record journal manual warning:", _rj_err)
+        _m_layers = (res.get("plan") or {}).get("layers") or []
+        _m_is_crypto = "USDT" in str(record.get("symbol", "")).upper() or "BTC" in str(record.get("symbol", "")).upper()
         layers_txt = "\n".join(
-            f"  - {'Tranche' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Layer'} {l['layer']}: {l['order_type']} @ {l['price']} | {'Qty' if ('USDT' in str(record.get('symbol','')).upper() or 'BTC' in str(record.get('symbol','')).upper()) else 'Lot'}: {l['lot']} | SL: {l['sl']} | TP: {l['tp']}"
-            for l in res["plan"]["layers"]
-        )
+            f"  - {'Tranche' if _m_is_crypto else 'Layer'} {l.get('layer', '?')}: {l.get('order_type', '-')} @ {l.get('price', '-')} | {'Qty' if _m_is_crypto else 'Lot'}: {l.get('lot', '-')} | SL: {l.get('sl', '-')} | TP: {l.get('tp', '-')}"
+            for l in _m_layers
+        ) or "  - (detail layer tidak tersedia)"
         send_telegram(
             f"✅ ORDER CONFIRMED ({horizon_code}) — {record['symbol']} Perpetual (Setup #{sid})\n"
             f"Mode: {res['mode']} | {quota_msg}\n"
