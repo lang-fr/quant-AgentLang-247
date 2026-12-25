@@ -31,24 +31,22 @@ def _safe_float(val: Any, fallback: float = 0.0) -> float:
 class InstitutionalExecutionEngine:
     def __init__(self):
         self.balance = float(os.getenv("ACCOUNT_BALANCE", "10000.0"))
-        self.risk_pct = float(os.getenv("RISK_PER_TRADE_PCT", "1.0"))
+        self.risk_pct = float(os.getenv("RISK_PER_TRADE_PCT", "0.5"))
         self.max_layers = int(os.getenv("MAX_LAYERS_PER_SETUP", "3"))
         self.metaapi_token = os.getenv("METAAPI_TOKEN", "").strip()
         self.metaapi_account_id = os.getenv("METAAPI_ACCOUNT_ID", "").strip()
 
-        # Konfigurasi Binance USD-M Futures (Testnet / Live) dengan fallback key
+        # Konfigurasi Binance USD-M Futures (Testnet/Demo terisolasi tanpa fallback ke live key)
         _demo_flag = os.getenv("BINANCE_DEMO_MODE", "").strip().lower() in ("1", "true", "yes", "on")
         self.binance_use_testnet = _demo_flag or (os.getenv("BINANCE_USE_TESTNET", "true").strip().lower() != "false")
         if self.binance_use_testnet:
             self.binance_api_key = (
                 os.getenv("BINANCE_DEMO_API_KEY", "").strip()
                 or os.getenv("BINANCE_TESTNET_API_KEY", "").strip()
-                or os.getenv("BINANCE_API_KEY", "").strip()
             )
             self.binance_api_secret = (
                 os.getenv("BINANCE_DEMO_SECRET", "").strip()
                 or os.getenv("BINANCE_TESTNET_SECRET", "").strip()
-                or os.getenv("BINANCE_API_SECRET", "").strip()
             )
             self.binance_base_urls = [
                 "https://demo-fapi.binance.com",

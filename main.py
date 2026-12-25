@@ -297,20 +297,35 @@ def record_sop_session_entry(symbol: str, horizon: str) -> None:
 
 
 def is_alert_in_cooldown(symbol: str, horizon: str, direction: str, entry_px: float) -> bool:
-    """Mencegah bot mengirim sinyal identik berulang kali ke Telegram."""
+    """Mencegah bot mengirim sinyal identik / di zona harga berdekatan berulang kali."""
     init_db()
-    cooldown_map = {"SCALP": 5400, "INTRADAY": 14400, "SWING": 43200}
-    cd_sec = cooldown_map.get(horizon.upper(), 14400)
-    rounded_px = round(entry_px, 1) if symbol == "XAUUSD" else round(entry_px, 0)
-    key = f"{symbol}_{horizon.upper()}_{direction.upper()}_{rounded_px}"
+    cooldown_map = {"SCALP": 14400, "INTRADAY": 28800, "SWING": 86400}
+    h_up = horizon.upper()
+    d_up = direction.upper()
+    cd_sec = cooldown_map.get(h_up, 28800)
+    is_xau = "XAU" in symbol.upper()
+    zone_pct = 0.0025 if is_xau else 0.0060
+    prefix = f"{symbol}_{h_up}_{d_up}_"
     now_ts = time.time()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     c = conn.cursor()
-    c.execute("SELECT sent_ts FROM alert_cooldown_store WHERE alert_key = ?", (key,))
-    row = c.fetchone()
+    c.execute("SELECT alert_key, sent_ts FROM alert_cooldown_store WHERE alert_key LIKE ?", (f"{prefix}%",))
+    rows = c.fetchall()
     conn.close()
-    return bool(row and (now_ts - float(row[0])) < cd_sec)
-
+    for alert_key, sent_ts in rows:
+        if (now_ts - float(sent_ts)) >= cd_sec:
+            continue
+        if not str(alert_key).startswith(prefix):
+            continue
+        if entry_px <= 0:
+            return True
+        try:
+            prev_px = float(str(alert_key)[len(prefix):])
+        except ValueError:
+            continue
+        if prev_px > 0 and abs(entry_px - prev_px) / prev_px <= zone_pct:
+            return True
+    return False
 
 def mark_alert_sent_cooldown(symbol: str, horizon: str, direction: str, entry_px: float, score: int) -> None:
     init_db()
@@ -644,18 +659,23 @@ def sanitize_and_enrich_setup_with_risk_engine(
         return st
 
     is_xau_sym = "XAU" in symbol.upper()
-    if "SCALP" in horizon_title.upper():
-        min_dist = 4.0 if is_xau_sym else round(entry_ref * 0.0035, 2)
-        max_dist = 6.0 if is_xau_sym else round(entry_ref * 0.0065, 2)
-    elif "INTRADAY" in horizon_title.upper():
-        min_dist = 6.0 if is_xau_sym else round(entry_ref * 0.0065, 2)
-        max_dist = 9.0 if is_xau_sym else round(entry_ref * 0.0120, 2)
-    else:
-        min_dist = 15.0 if is_xau_sym else round(entry_ref * 0.0150, 2)
-        max_dist = 30.0 if is_xau_sym else round(entry_ref * 0.0280, 2)
-
-    vol_regime = garch_info.get("volatility_regime", "NORMAL_VOLATILITY")
+    vol_regime = str(garch_info.get("volatility_regime", "NORMAL_VOLATILITY")).upper()
     size_multiplier = 0.65 if vol_regime == "EXTREME_VOLATILITY_REDUCE_SIZE" else 1.0
+    vol_sl_mult = 1.25 if "EXTREME" in vol_regime else (1.10 if "HIGH" in vol_regime else 1.0)
+    atr_hint = _parse_first_float(garch_info.get("atr_14") or garch_info.get("atr"), 0.0)
+
+    if "SCALP" in horizon_title.upper():
+        min_pct, max_pct = (0.0025, 0.0045) if is_xau_sym else (0.0060, 0.0120)
+        atr_floor = atr_hint * 0.8 if atr_hint > 0 else 0.0
+    elif "INTRADAY" in horizon_title.upper():
+        min_pct, max_pct = (0.0040, 0.0085) if is_xau_sym else (0.0100, 0.0220)
+        atr_floor = atr_hint * 1.2 if atr_hint > 0 else 0.0
+    else:
+        min_pct, max_pct = (0.0085, 0.0180) if is_xau_sym else (0.0220, 0.0450)
+        atr_floor = atr_hint * 1.8 if atr_hint > 0 else 0.0
+
+    min_dist = round(max(entry_ref * min_pct * vol_sl_mult, atr_floor), 2)
+    max_dist = round(max(entry_ref * max_pct * vol_sl_mult, min_dist * 1.5), 2)
 
     sl_dist = abs(entry_ref - sl_raw)
 
@@ -685,23 +705,33 @@ def sanitize_and_enrich_setup_with_risk_engine(
     st["valid_setup"] = rr_numeric >= 2.5
 
     risk_usd = round(exec_engine.balance * (exec_engine.risk_pct / 100.0) * size_multiplier, 2)
-    contract_size = 100.0 if symbol == "XAUUSD" else 1.0
-    total_lot = max(0.01, round(risk_usd / max(sl_dist * contract_size, 1.0), 2))
-    l1 = max(0.01, round(total_lot * 0.30, 2))
-    l2 = max(0.01, round(total_lot * 0.40, 2))
-    l3 = max(0.01, round(total_lot * 0.30, 2))
+    contract_size = 100.0 if is_xau_sym else 1.0
+    step = 0.01 if is_xau_sym else 0.001
+    dec = 2 if is_xau_sym else 3
+    raw_qty = risk_usd / max(sl_dist * contract_size, 1e-6)
+    total_lot = max(step, round(int(raw_qty / step) * step, dec))
+    min_risk_note = " [MIN_LOT>RISK]" if (total_lot * sl_dist * contract_size) > (risk_usd * 1.25) else ""
+    total_steps = int(round(total_lot / step))
+    if total_steps >= 3:
+        s1 = max(1, int(total_steps * 0.30))
+        s3 = max(1, int(total_steps * 0.30))
+        s2 = max(1, total_steps - s1 - s3)
+        l1, l2, l3 = round(s1 * step, dec), round(s2 * step, dec), round(s3 * step, dec)
+    else:
+        l1, l2, l3 = total_lot, 0.0, 0.0
 
     re_note = ""
     # Catatan: evaluate_setup tidak tersedia pada InstitutionalRiskEngine, dan
     # evaluate_trade_signal selalu menulis ke tabel SQLite daily_equity_tracker.
     # Sengaja tidak dipanggil pada formatter laporan agar tetap read-only.
 
-    bep_offset = 1.0 if symbol == "XAUUSD" else 25.0
+    bep_offset = round(max(1.5, entry_ref * 0.0005), 2) if is_xau_sym else round(max(25.0, entry_ref * 0.0012), 2)
     bep_price = round(entry_ref + bep_offset if "BUY" in direction else entry_ref - bep_offset, 2)
     st["risk_summary"] = (
         f"Total Qty/Lot: {total_lot} (T1:{l1} | T2:{l2} | T3:{l3}) | "
         f"Risk: ${risk_usd} | BEP+1: {bep_price}{re_note}"
         + (" [SL Dikalibrasi RiskEngine]" if sl_corrected else "")
+        + min_risk_note
     )
     return st
 
@@ -1351,11 +1381,16 @@ def build_and_send_institutional_report(trigger: str = "Scheduled"):
         auto_exec_summary = ""
         if AUTO_EXECUTE_ENABLED and fresh_qualified and not blackout and quota_ok_global and not TRADING_ENABLED:
             print("[KILL_SWITCH] TRADING_ENABLED=false; auto-execute diblokir.")
-        elif TRADING_ENABLED and AUTO_EXECUTE_ENABLED and fresh_qualified and not blackout and quota_ok_global:
-            # Prioritaskan Intraday -> Scalp -> Swing yang lolos >= 75
-            priority_order = {"INTRADAY": 1, "SCALP": 2, "SWING": 3}
-            fresh_qualified.sort(key=lambda x: priority_order.get(x["horizon_code"], 9))
-            chosen_auto = fresh_qualified[0]
+        elif TRADING_ENABLED and AUTO_EXECUTE_ENABLED and fresh_qualified and not blackout and quota_ok_global and (
+            os.getenv("ALLOW_AUTO_SCALP", "false").strip().lower() in ("1", "true", "yes", "on")
+            or any(x["horizon_code"] != "SCALP" for x in fresh_qualified)
+        ):
+            # Prioritaskan Intraday -> Swing -> Scalp (SCALP auto diblokir kecuali ALLOW_AUTO_SCALP=true)
+            allow_auto_scalp = os.getenv("ALLOW_AUTO_SCALP", "false").strip().lower() in ("1", "true", "yes", "on")
+            auto_candidates = fresh_qualified if allow_auto_scalp else [x for x in fresh_qualified if x["horizon_code"] != "SCALP"]
+            priority_order = {"INTRADAY": 1, "SWING": 2, "SCALP": 3}
+            auto_candidates.sort(key=lambda x: priority_order.get(x["horizon_code"], 9))
+            chosen_auto = auto_candidates[0]
             chosen_h_code = chosen_auto["horizon_code"]
             chosen_st = chosen_auto["setup"]
 

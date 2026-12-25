@@ -1,3 +1,4 @@
+import os
 import json
 import sqlite3
 import datetime
@@ -60,7 +61,12 @@ class OutcomeVerifierEngine:
 
     def _get_history_df(self, yf_ticker: str) -> pd.DataFrame:
         try:
-            df = yf.Ticker(yf_ticker).history(period="5d", interval="15m")
+            df = pd.DataFrame()
+            for _p in ("60d", "30d", "5d"):
+                _cand = yf.Ticker(yf_ticker).history(period=_p, interval="15m")
+                if _cand is not None and not _cand.empty:
+                    df = _cand
+                    break
             if df is None or df.empty:
                 return pd.DataFrame()
             if df.index.tz is None:
@@ -91,63 +97,79 @@ class OutcomeVerifierEngine:
                 return val
         return None
 
-    def _evaluate_single_asset(self, setup: Optional[dict], df_after: pd.DataFrame) -> Tuple[str, float]:
+    def _evaluate_single_asset(
+        self,
+        setup: Optional[dict],
+        df_after: pd.DataFrame,
+        created_dt: Optional[datetime.datetime] = None,
+        max_wait_hours: int = 24,
+    ) -> Tuple[str, float]:
         if not setup or df_after.empty:
             return "OPEN", 0.0
 
         direction = str(setup.get("direction", "BUY")).upper()
+        is_sell = "SELL" in direction
         entry = _safe_float(setup.get("entry"), 0.0)
         sl = _safe_float(setup.get("sl"), entry)
         tp1 = _safe_float(setup.get("tp1"), entry)
         tp2 = _safe_float(setup.get("tp2"), tp1)
         tp3 = _safe_float(setup.get("tp3"), tp2)
 
-        if entry <= 0:
-            return "OPEN", 0.0
+        if entry <= 0 or abs(entry - sl) < 1e-6:
+            return "INVALID", 0.0
 
-        risk_dist = max(abs(entry - sl), 1e-6)
-        r_tp1 = round(abs(tp1 - entry) / risk_dist, 2)
-        r_tp2 = round(abs(tp2 - entry) / risk_dist, 2)
-        r_tp3 = round(abs(tp3 - entry) / risk_dist, 2)
+        risk_dist = abs(entry - sl)
+        r_tp1 = abs(tp1 - entry) / risk_dist
+        r_tp2 = abs(tp2 - entry) / risk_dist
+        r_tp3 = abs(tp3 - entry) / risk_dist
 
         triggered = False
-        bep_active = False
+        tp1_hit = False
+        tp2_hit = False
+        expire_dt = (created_dt + datetime.timedelta(hours=max_wait_hours)) if created_dt is not None else None
 
-        for _, bar in df_after.iterrows():
+        for ts, bar in df_after.iterrows():
             hi = float(bar["High"])
             lo = float(bar["Low"])
 
-            if "SELL" in direction:
-                if not triggered and hi >= entry:
-                    triggered = True
-                if triggered:
-                    if hi >= sl and not bep_active:
-                        return "SL_LOSS", -1.0
-                    if lo <= tp3:
-                        return "TP3_WON", r_tp3
-                    if lo <= tp2:
-                        bep_active = True
-                    elif lo <= tp1:
-                        bep_active = True
-                    if bep_active and hi >= entry:
-                        return "BEP_CLOSED", round(max(r_tp1, r_tp2 * 0.5) * 0.5, 2)
+            if not triggered:
+                if expire_dt is not None and ts > expire_dt:
+                    return "EXPIRED", 0.0
+                if not ((hi >= entry) if is_sell else (lo <= entry)):
+                    continue
+                triggered = True
+                # Konservatif pada candle fill yang sama: cek SL dulu tanpa instant-BEP
+                if (hi >= sl) if is_sell else (lo <= sl):
+                    return "SL_LOSS", -1.0
             else:
-                if not triggered and lo <= entry:
-                    triggered = True
-                if triggered:
-                    if lo <= sl and not bep_active:
+                # Cek stop dari status proteksi akhir candle SEBELUMNYA (anti instant-BEP intra-bar)
+                if tp2_hit:
+                    if (hi >= tp1) if is_sell else (lo <= tp1):
+                        return "TP2_THEN_TP1SL", round(0.5 * r_tp1 + 0.3 * r_tp2 + 0.2 * r_tp1, 2)
+                elif tp1_hit:
+                    if (hi >= entry) if is_sell else (lo <= entry):
+                        return "BEP_AFTER_TP1", round(0.5 * r_tp1, 2)
+                else:
+                    if (hi >= sl) if is_sell else (lo <= sl):
                         return "SL_LOSS", -1.0
-                    if hi >= tp3:
-                        return "TP3_WON", r_tp3
-                    if hi >= tp2:
-                        bep_active = True
-                    elif hi >= tp1:
-                        bep_active = True
-                    if bep_active and lo <= entry:
-                        return "BEP_CLOSED", round(max(r_tp1, r_tp2 * 0.5) * 0.5, 2)
 
-        if bep_active:
-            return "TP1_HIT_BEP_ACTIVE", r_tp1
+            # Update TP setelah lolos cek stop candle berjalan (skema partial 50/30/20 konsisten)
+            if (lo <= tp3) if is_sell else (hi >= tp3):
+                return "TP3_BLENDED", round(0.5 * r_tp1 + 0.3 * r_tp2 + 0.2 * r_tp3, 2)
+            if not tp2_hit and ((lo <= tp2) if is_sell else (hi >= tp2)):
+                tp1_hit = True
+                tp2_hit = True
+            elif not tp1_hit and ((lo <= tp1) if is_sell else (hi >= tp1)):
+                tp1_hit = True
+
+        if tp2_hit:
+            return "TP2_ACTIVE", round(0.5 * r_tp1 + 0.3 * r_tp2 + 0.2 * r_tp1, 2)
+        if tp1_hit:
+            return "TP1_ACTIVE", round(0.5 * r_tp1, 2)
+        if triggered:
+            return "OPEN", 0.0
+        if expire_dt is not None and df_after.index[-1] > expire_dt:
+            return "EXPIRED", 0.0
         return "OPEN", 0.0
 
     def _parse_wib_timestamp(self, ts_str: str) -> Optional[datetime.datetime]:
@@ -178,7 +200,10 @@ class OutcomeVerifierEngine:
 
         updated_count = 0
         for row_id, created_wib, symbol, bundle_str, status, outcome_status, realized_r in rows:
-            if outcome_status in ("TP3_WON", "SL_LOSS", "BEP_CLOSED"):
+            if outcome_status in (
+                "TP3_WON", "TP3_BLENDED", "SL_LOSS", "BEP_CLOSED",
+                "BEP_AFTER_TP1", "TP2_THEN_TP1SL", "EXPIRED", "INVALID",
+            ):
                 continue
 
             created_dt = self._parse_wib_timestamp(created_wib)
@@ -194,7 +219,10 @@ class OutcomeVerifierEngine:
             df_src = btc_df if "BTC" in str(symbol).upper() else xau_df
             df_after = df_src[df_src.index >= created_dt] if not df_src.empty else pd.DataFrame()
 
-            new_outcome, new_r = self._evaluate_single_asset(setup, df_after)
+            max_wait_h = 72 if "SWING" in str(status).upper() else 24
+            new_outcome, new_r = self._evaluate_single_asset(
+                setup, df_after, created_dt=created_dt, max_wait_hours=max_wait_h
+            )
             if new_outcome != (outcome_status or "OPEN") or new_r != float(realized_r or 0.0):
                 cur.execute(
                     "UPDATE setups_store SET outcome_status = ?, realized_r = ? WHERE id = ?",
@@ -251,7 +279,8 @@ class OutcomeVerifierEngine:
 
         closed_trades = wins + losses
         win_rate = round((wins / closed_trades) * 100.0, 1) if closed_trades > 0 else 0.0
-        daily_pnl_pct = round(today_r * 1.0, 2)
+        risk_pct_cfg = float(os.getenv("RISK_PER_TRADE_PCT", "0.5"))
+        daily_pnl_pct = round(today_r * risk_pct_cfg, 2)
 
         return {
             "total_approved": total_approved,
